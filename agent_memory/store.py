@@ -67,6 +67,41 @@ class MemoryGraphStore:
     def _scan(self, table: Any) -> Any:
         return table.query()
 
+    @staticmethod
+    def _distance_to_similarity(distance: float) -> float:
+        """Convert a distance metric to a bounded similarity score in [0, 1]."""
+        safe_distance = max(0.0, distance)
+        if safe_distance <= 1.0:
+            return 1.0 - safe_distance
+        return 1.0 / (1.0 + safe_distance)
+
+    def _attach_similarity_scores(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach a normalized similarity score to hybrid search rows."""
+        if not results:
+            return []
+
+        relevance_scores = [
+            max(float(row.get("_relevance_score", 0.0) or 0.0), 0.0)
+            for row in results
+            if row.get("_relevance_score") is not None
+        ]
+        max_relevance = max(relevance_scores) if relevance_scores else 0.0
+
+        scored_results: list[dict[str, Any]] = []
+        for row in results:
+            similarity_score = 0.0
+            if row.get("_distance") is not None:
+                similarity_score = self._distance_to_similarity(float(row.get("_distance") or 0.0))
+            elif row.get("_relevance_score") is not None:
+                raw_relevance = max(float(row.get("_relevance_score") or 0.0), 0.0)
+                similarity_score = (raw_relevance / max_relevance) if max_relevance > 0 else 0.0
+
+            scored_row = dict(row)
+            scored_row["similarity_score"] = max(0.0, min(1.0, similarity_score))
+            scored_results.append(scored_row)
+
+        return scored_results
+
     async def save(
         self,
         content: str,
@@ -198,7 +233,13 @@ class MemoryGraphStore:
             .to_list()
         )
 
-        return results
+        scored_results = self._attach_similarity_scores(results)
+        score_threshold = max(0.0, float(min_score))
+        return [
+            row
+            for row in scored_results
+            if float(row.get("similarity_score", 0.0) or 0.0) >= score_threshold
+        ]
 
     async def vector_search(self, query: str, max_results: int = 10) -> list[dict[str, Any]]:
         if max_results <= 0:

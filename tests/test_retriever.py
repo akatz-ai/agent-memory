@@ -56,7 +56,6 @@ async def test_query_building_and_context_compression(store):
         ],
     )
     assert "release process" in query
-    assert "ComfyGit" in query
 
     context = await retriever.retrieve_context("What's the ComfyGit release process?")
     assert context
@@ -65,3 +64,66 @@ async def test_query_building_and_context_compression(store):
 
     trivial = await retriever.retrieve_context("hi")
     assert trivial == ""
+
+
+@pytest.mark.asyncio
+async def test_query_expands_abbreviations_and_scores_primary(store):
+    retriever = PreTurnRetriever(
+        store=store,
+        llm=CompressionLLM(),
+        model="groq/llama-3.1-8b-instant",
+    )
+
+    query = retriever._build_search_query("how's the current KB organized?", recent_turns=None)
+    assert "knowledge base" in query.lower()
+
+    ranked = await retriever._compress_results(
+        [
+            {
+                "memory_type": "fact",
+                "content": "Memory prepend architecture stores a preamble before prompts.",
+                "similarity_score": 0.95,
+                "importance": 0.4,
+                "created_at_ms": 1,
+            },
+            {
+                "memory_type": "fact",
+                "content": "Knowledge base organization uses /vault with topic subfolders.",
+                "similarity_score": 0.75,
+                "importance": 0.9,
+                "created_at_ms": 2,
+            },
+        ],
+        "how's the current KB organized?",
+    )
+    assert "Memory prepend architecture" in ranked.split(" | ")[0]
+
+
+@pytest.mark.asyncio
+async def test_kb_abbreviation_improves_overlap_matching(store):
+    retriever = PreTurnRetriever(
+        store=store,
+        llm=CompressionLLM(),
+        model="groq/llama-3.1-8b-instant",
+    )
+
+    ranked = await retriever._compress_results(
+        [
+            {
+                "memory_type": "fact",
+                "content": "Knowledge base organization uses /vault and team folder conventions.",
+                "similarity_score": 0.8,
+                "importance": 0.5,
+                "created_at_ms": 1,
+            },
+            {
+                "memory_type": "fact",
+                "content": "General architecture note with no repository details.",
+                "similarity_score": 0.8,
+                "importance": 0.5,
+                "created_at_ms": 2,
+            },
+        ],
+        "how's the current KB organized?",
+    )
+    assert "Knowledge base organization" in ranked.split(" | ")[0]

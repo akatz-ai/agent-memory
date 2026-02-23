@@ -91,6 +91,28 @@ async def test_store_search_and_graph_traversal(store):
 
 
 @pytest.mark.asyncio
+async def test_hybrid_search_scores_and_min_score_filter(store):
+    await store.save(
+        content="Knowledge base organization uses a vault folder with topic subfolders.",
+        memory_type="fact",
+        importance=0.9,
+    )
+    await store.save(
+        content="Memory prepend architecture adds prior context before user messages.",
+        memory_type="fact",
+        importance=0.8,
+    )
+
+    scored = await store.hybrid_search("How is the KB organized?", max_results=5, min_score=0.0)
+    assert scored
+    assert all("similarity_score" in row for row in scored)
+    assert all(0.0 <= float(row["similarity_score"]) <= 1.0 for row in scored)
+
+    filtered = await store.hybrid_search("How is the KB organized?", max_results=5, min_score=1.01)
+    assert filtered == []
+
+
+@pytest.mark.asyncio
 async def test_store_recall_modes_and_access_tracking(store):
     low_id = await store.save(
         content="Minor detail about a scratch branch.",
