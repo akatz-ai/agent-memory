@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from agent_memory.prompts import EXTRACTION_PROMPT
+from agent_memory.protocols import LLMProvider
+from agent_memory.store import MemoryGraphStore
+
+
+class MemoryConsolidator:
+    def __init__(
+        self,
+        store: MemoryGraphStore,
+        llm: LLMProvider,
+        model: str,
+        dedup_threshold: float = 0.3,
+    ):
+        self.store = store
+        self.llm = llm
+        self.model = model
+        self.dedup_threshold = dedup_threshold
+
+    async def extract_from_messages(
+        self,
+        messages: list[dict[str, Any]],
+        peer_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        transcript = self._format_transcript(messages)
+        response = await self.llm.complete(
+            messages=[
+                {"role": "system", "content": EXTRACTION_PROMPT},
+                {"role": "user", "content": transcript},
+            ],
+            model=self.model,
+            temperature=0.0,
+            max_tokens=2000,
+        )
+        return self._parse_extraction_response(response)
+
+    async def consolidate_session(
+        self,
+        messages: list[dict[str, Any]],
+        peer_key: str | None = None,
+    ) -> dict[str, int]:
+        extracted = await self.extract_from_messages(messages=messages, peer_key=peer_key)
+
+        added = 0
+        updated = 0
+        new_or_updated_ids: list[str] = []
+
+        for candidate in extracted:
+            content = candidate.get("content", "").strip()
+            if not content:
+                continue
+
+            action = await self._deduplicate(candidate)
+            if action == "skip":
+                continue
+
+            if action.startswith("update:"):
+                existing_id = action.split(":", 1)[1]
+                ok = await self.store.update(
+                    existing_id,
+                    content=content,
+                    importance=self._coerce_importance(candidate.get("importance", 0.5)),
+                    memory_type=candidate.get("memory_type", "fact"),
+                )
+                if ok:
+                    updated += 1
+                    new_or_updated_ids.append(existing_id)
+            else:
+                memory_id = await self.store.save(
+                    content=content,
+                    memory_type=candidate.get("memory_type", "fact"),
+                    importance=self._coerce_importance(candidate.get("importance", 0.5)),
+                    source="consolidation",
+                    peer_key=peer_key,
+                    entities=self._normalize_entities(candidate.get("entities", [])),
+                )
+                added += 1
+                new_or_updated_ids.append(memory_id)
+
+        edges_created = await self._create_entity_edges(new_or_updated_ids)
+        return {"added": added, "updated": updated, "edges_created": edges_created}
+
+    async def _deduplicate(self, candidate: dict[str, Any]) -> str:
+        content = candidate.get("content", "").strip()
+        if not content:
+            return "skip"
+
+        results = await self.store.vector_search(content, max_results=3)
+        if not results:
+            return "new"
+
+        top = results[0]
+        distance = float(top.get("_distance", 1.0))
+        if distance < self.dedup_threshold:
+            return f"update:{top['id']}"
+        return "new"
+
+    async def _create_entity_edges(self, memory_ids: list[str]) -> int:
+        mems: list[dict[str, Any]] = []
+        for memory_id in memory_ids:
+            mem = await self.store.get(memory_id)
+            if mem:
+                mems.append(mem)
+
+        edges = 0
+        seen_pairs: set[tuple[str, str]] = set()
+
+        for i, m1 in enumerate(mems):
+            e1 = set(self._normalize_entities(m1.get("entities", [])))
+            if not e1:
+                continue
+            for m2 in mems[i + 1 :]:
+                e2 = set(self._normalize_entities(m2.get("entities", [])))
+                shared = e1 & e2
+                if not shared:
+                    continue
+
+                pair = tuple(sorted((m1["id"], m2["id"])))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+
+                await self.store.associate(
+                    source_id=m1["id"],
+                    target_id=m2["id"],
+                    relation_type="related_to",
+                    weight=min(1.0, len(shared) * 0.3),
+                    provenance="entity_overlap",
+                )
+                edges += 1
+
+        return edges
+
+    def _format_transcript(self, messages: list[dict[str, Any]]) -> str:
+        lines = []
+        for msg in messages:
+            role = msg.get("role", "unknown")
+            content = str(msg.get("content", ""))
+            lines.append(f"[{role}]: {content}")
+        return "\n".join(lines)
+
+    def _parse_extraction_response(self, response: str) -> list[dict[str, Any]]:
+        parsed = self._parse_json_array(response)
+        output: list[dict[str, Any]] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            output.append(
+                {
+                    "content": content,
+                    "memory_type": str(item.get("memory_type", "fact")),
+                    "importance": self._coerce_importance(item.get("importance", 0.5)),
+                    "entities": self._normalize_entities(item.get("entities", [])),
+                }
+            )
+        return output
+
+    def _parse_json_array(self, raw: str) -> list[Any]:
+        candidate = raw.strip()
+
+        fenced = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", candidate, flags=re.DOTALL)
+        if fenced:
+            candidate = fenced.group(1)
+
+        start = candidate.find("[")
+        end = candidate.rfind("]")
+        if start >= 0 and end > start:
+            candidate = candidate[start : end + 1]
+
+        try:
+            parsed = json.loads(candidate)
+            return parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            return []
+
+    def _normalize_entities(self, entities: Any) -> list[str]:
+        if not isinstance(entities, list):
+            return []
+        out: list[str] = []
+        for entity in entities:
+            text = str(entity).strip()
+            if text:
+                out.append(text)
+        return out
+
+    def _coerce_importance(self, value: Any) -> float:
+        try:
+            importance = float(value)
+        except (TypeError, ValueError):
+            importance = 0.5
+        return max(0.0, min(1.0, importance))

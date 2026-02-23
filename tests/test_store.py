@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_store_crud_soft_delete_and_stats(store):
+    memory_id = await store.save(
+        content="Alex prefers running ComfyGit release checks on Fridays.",
+        memory_type="preference",
+        importance=0.82,
+        source="conversation",
+        peer_key="slack:123",
+        entities=["Alex", "ComfyGit"],
+    )
+
+    record = await store.get(memory_id)
+    assert record is not None
+    assert record["memory_type"] == "preference"
+    assert record["forgotten"] == 0
+
+    updated = await store.update(
+        memory_id,
+        content="Alex prefers running ComfyGit release checks on Thursday afternoons.",
+        importance=0.9,
+        memory_type="decision",
+    )
+    assert updated is True
+
+    updated_record = await store.get(memory_id)
+    assert updated_record is not None
+    assert "Thursday" in updated_record["content"]
+    assert updated_record["importance"] == pytest.approx(0.9)
+    assert updated_record["memory_type"] == "decision"
+    assert updated_record["version"] >= 2
+
+    forgot = await store.forget(memory_id, reason="stale")
+    assert forgot is True
+
+    final_record = await store.get(memory_id)
+    assert final_record is not None
+    assert final_record["forgotten"] == 1
+
+    stats = await store.stats()
+    assert stats["total_memories"] == 0
+    assert stats["forgotten"] == 1
+
+
+@pytest.mark.asyncio
+async def test_store_search_and_graph_traversal(store):
+    release_id = await store.save(
+        content="ComfyGit release process requires changelog review and semantic tagging.",
+        memory_type="fact",
+        importance=0.9,
+        entities=["ComfyGit", "release"],
+    )
+    workflow_id = await store.save(
+        content="Codex tmux workflow keeps one pane for tests and one for implementation.",
+        memory_type="observation",
+        importance=0.7,
+        entities=["Codex", "tmux"],
+    )
+    timezone_id = await store.save(
+        content="Alex timezone is PST and meetings start after 10 AM Pacific.",
+        memory_type="identity",
+        importance=0.95,
+        entities=["Alex", "PST"],
+    )
+
+    await store.associate(release_id, workflow_id, relation_type="related_to", weight=0.6)
+    await store.associate(workflow_id, timezone_id, relation_type="related_to", weight=0.5)
+
+    hybrid = await store.hybrid_search("ComfyGit release process", max_results=5)
+    assert hybrid
+    assert any("ComfyGit" in row["content"] for row in hybrid)
+
+    keyword = await store.keyword_search("timezone PST", max_results=5)
+    assert keyword
+    assert any("PST" in row["content"] for row in keyword)
+
+    vector = await store.vector_search("tmux workflow", max_results=5)
+    assert vector
+    assert any("tmux" in row["content"].lower() for row in vector)
+
+    graph = await store.get_neighbors(release_id, depth=2)
+    node_ids = {node["id"] for node in graph["nodes"]}
+    assert release_id in node_ids
+    assert workflow_id in node_ids
+    assert timezone_id in node_ids
+    assert len(graph["edges"]) >= 2
+
+
+@pytest.mark.asyncio
+async def test_store_recall_modes_and_access_tracking(store):
+    low_id = await store.save(
+        content="Minor detail about a scratch branch.",
+        memory_type="observation",
+        importance=0.2,
+    )
+    high_id = await store.save(
+        content="Critical decision: use Groq llama-3.3-70b-versatile for consolidation.",
+        memory_type="decision",
+        importance=0.98,
+    )
+    mid_id = await store.save(
+        content="Alex uses PST and prefers afternoon planning sessions.",
+        memory_type="identity",
+        importance=0.7,
+    )
+
+    important = await store.recall(mode="important", max_results=3, graph_depth=0)
+    assert important
+    assert important[0]["id"] == high_id
+
+    recent = await store.recall(mode="recent", max_results=2, graph_depth=0)
+    assert len(recent) == 2
+    assert recent[0]["id"] in {mid_id, high_id, low_id}
+
+    recalled = await store.recall(query="Alex timezone", mode="hybrid", max_results=3)
+    assert recalled
+    for row in recalled:
+        rec = await store.get(row["id"])
+        assert rec is not None
+        assert rec["access_count"] >= 1
+        assert rec["last_accessed_at_ms"] is not None
+
+    stats = await store.stats()
+    assert stats["total_memories"] == 3
+    assert stats["by_type"]["decision"] == 1

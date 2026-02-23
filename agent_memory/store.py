@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import inspect
+import os
+import time
+import uuid
+from collections import Counter
+from typing import Any
+
+import lancedb
+
+from agent_memory.protocols import EmbeddingProvider
+from agent_memory.schema import AssociationEdge, MemoryRecord
+
+
+def _quote(value: str) -> str:
+    return value.replace("'", "''")
+
+
+class MemoryGraphStore:
+    def __init__(self, db_path: str, embedding: EmbeddingProvider):
+        self._db_path = db_path
+        self._embedding = embedding
+        self._db = None
+        self._memories = None
+        self._associations = None
+
+    async def initialize(self) -> None:
+        db_path = os.path.expanduser(self._db_path)
+        self._db = await lancedb.connect_async(db_path)
+
+        list_tables_response = await self._db.list_tables()
+        table_names = set(list_tables_response.tables)
+        if "memories" not in table_names:
+            self._memories = await self._db.create_table("memories", schema=MemoryRecord)
+            from lancedb.index import FTS
+
+            await self._memories.create_index("content", config=FTS())
+        else:
+            self._memories = await self._db.open_table("memories")
+            from lancedb.index import FTS
+
+            try:
+                await self._memories.create_index("content", config=FTS())
+            except Exception:
+                pass
+
+        if "associations" not in table_names:
+            self._associations = await self._db.create_table("associations", schema=AssociationEdge)
+        else:
+            self._associations = await self._db.open_table("associations")
+
+    async def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+
+    async def _ensure_initialized(self) -> None:
+        if self._db is None or self._memories is None or self._associations is None:
+            await self.initialize()
+
+    async def _search(self, table: Any, *args: Any, **kwargs: Any) -> Any:
+        query = table.search(*args, **kwargs)
+        if inspect.isawaitable(query):
+            query = await query
+        return query
+
+    def _scan(self, table: Any) -> Any:
+        return table.query()
+
+    async def save(
+        self,
+        content: str,
+        memory_type: str = "fact",
+        importance: float = 0.5,
+        source: str = "conversation",
+        source_session: str | None = None,
+        peer_key: str | None = None,
+        entities: list[str] | None = None,
+        associations: list[dict[str, Any]] | None = None,
+    ) -> str:
+        await self._ensure_initialized()
+
+        memory_id = str(uuid.uuid4())
+        now = int(time.time() * 1000)
+        vector = await self._embedding.embed_one(content)
+
+        record = MemoryRecord(
+            id=memory_id,
+            content=content,
+            vector=vector,
+            memory_type=memory_type,
+            importance=max(0.0, min(1.0, importance)),
+            source=source,
+            source_session=source_session,
+            peer_key=peer_key,
+            entities=entities or [],
+            created_at_ms=now,
+            updated_at_ms=now,
+        )
+        await self._memories.add([record.model_dump()])
+
+        if associations:
+            for assoc in associations:
+                target_id = assoc.get("target_id")
+                if not target_id:
+                    continue
+                await self.associate(
+                    source_id=memory_id,
+                    target_id=target_id,
+                    relation_type=assoc.get("relation_type", "related_to"),
+                    weight=float(assoc.get("weight", 1.0)),
+                    provenance=assoc.get("provenance"),
+                )
+
+        return memory_id
+
+    async def update(
+        self,
+        memory_id: str,
+        content: str | None = None,
+        importance: float | None = None,
+        memory_type: str | None = None,
+    ) -> bool:
+        await self._ensure_initialized()
+
+        existing = await self.get(memory_id)
+        if not existing:
+            return False
+
+        updates: dict[str, Any] = {
+            "updated_at_ms": int(time.time() * 1000),
+            "version": int(existing.get("version", 1)) + 1,
+        }
+        if content is not None:
+            updates["content"] = content
+            updates["vector"] = await self._embedding.embed_one(content)
+        if importance is not None:
+            updates["importance"] = max(0.0, min(1.0, importance))
+        if memory_type is not None:
+            updates["memory_type"] = memory_type
+
+        await self._memories.update(updates=updates, where=f"id = '{_quote(memory_id)}'")
+        return True
+
+    async def forget(self, memory_id: str, reason: str | None = None) -> bool:
+        await self._ensure_initialized()
+
+        existing = await self.get(memory_id)
+        if not existing:
+            return False
+
+        await self._memories.update(
+            updates={
+                "forgotten": 1,
+                "updated_at_ms": int(time.time() * 1000),
+                "version": int(existing.get("version", 1)) + 1,
+            },
+            where=f"id = '{_quote(memory_id)}'",
+        )
+        return True
+
+    async def get(self, memory_id: str) -> dict[str, Any] | None:
+        await self._ensure_initialized()
+
+        query = self._scan(self._memories)
+        results = await query.where(f"id = '{_quote(memory_id)}'").limit(1).to_list()
+        return results[0] if results else None
+
+    async def hybrid_search(
+        self,
+        query: str,
+        max_results: int = 10,
+        memory_type: str | None = None,
+        peer_key: str | None = None,
+        min_score: float = 0.3,
+    ) -> list[dict[str, Any]]:
+        if max_results <= 0:
+            return []
+        await self._ensure_initialized()
+
+        from lancedb.rerankers import RRFReranker
+
+        query_vector = await self._embedding.embed_one(query)
+
+        filters = ["forgotten = 0"]
+        if memory_type:
+            filters.append(f"memory_type = '{_quote(memory_type)}'")
+        if peer_key:
+            filters.append(f"peer_key = '{_quote(peer_key)}'")
+        where_clause = " AND ".join(filters)
+
+        vector_query = await self._search(self._memories, query_vector, query_type="vector")
+        results = await (
+            vector_query.nearest_to_text(query, columns="content")
+            .where(where_clause)
+            .rerank(RRFReranker())
+            .limit(max_results)
+            .to_list()
+        )
+
+        return results
+
+    async def vector_search(self, query: str, max_results: int = 10) -> list[dict[str, Any]]:
+        if max_results <= 0:
+            return []
+        await self._ensure_initialized()
+
+        query_vector = await self._embedding.embed_one(query)
+        vector_query = await self._search(self._memories, query_vector, query_type="vector")
+        return await vector_query.where("forgotten = 0").limit(max_results).to_list()
+
+    async def keyword_search(self, query: str, max_results: int = 10) -> list[dict[str, Any]]:
+        if max_results <= 0:
+            return []
+        await self._ensure_initialized()
+
+        fts_query = await self._search(self._memories, query, query_type="fts")
+        return await fts_query.where("forgotten = 0").limit(max_results).to_list()
+
+    async def recall(
+        self,
+        query: str | None = None,
+        mode: str = "hybrid",
+        memory_type: str | None = None,
+        peer_key: str | None = None,
+        max_results: int = 10,
+        graph_depth: int = 1,
+    ) -> list[dict[str, Any]]:
+        await self._ensure_initialized()
+
+        if mode == "hybrid" and query:
+            results = await self.hybrid_search(
+                query=query,
+                max_results=max_results,
+                memory_type=memory_type,
+                peer_key=peer_key,
+            )
+        elif mode == "vector" and query:
+            results = await self.vector_search(query=query, max_results=max_results)
+        elif mode == "keyword" and query:
+            results = await self.keyword_search(query=query, max_results=max_results)
+        elif mode in {"recent", "important"}:
+            base_query = self._scan(self._memories)
+            limit = max(max_results * 5, 50)
+            where_parts = ["forgotten = 0"]
+            if memory_type:
+                where_parts.append(f"memory_type = '{_quote(memory_type)}'")
+            if peer_key:
+                where_parts.append(f"peer_key = '{_quote(peer_key)}'")
+            rows = await base_query.where(" AND ".join(where_parts)).limit(limit).to_list()
+            if mode == "recent":
+                rows.sort(key=lambda r: r.get("created_at_ms", 0), reverse=True)
+            else:
+                rows.sort(key=lambda r: r.get("importance", 0.0), reverse=True)
+            results = rows[:max_results]
+        else:
+            results = []
+
+        if not results:
+            return []
+
+        deduped = {row["id"]: row for row in results if row.get("id")}
+
+        if graph_depth > 0:
+            seed_ids = [row["id"] for row in results[:5] if row.get("id")]
+            graph_results = await self._expand_graph(seed_ids, depth=graph_depth)
+            for row in graph_results:
+                row_id = row.get("id")
+                if row_id and row_id not in deduped:
+                    deduped[row_id] = row
+
+        all_results = list(deduped.values())
+        await self.record_access([row["id"] for row in all_results if row.get("id")])
+        return all_results
+
+    async def associate(
+        self,
+        source_id: str,
+        target_id: str,
+        relation_type: str = "related_to",
+        weight: float = 1.0,
+        provenance: str | None = None,
+    ) -> str:
+        await self._ensure_initialized()
+
+        edge_id = str(uuid.uuid4())
+        edge = AssociationEdge(
+            id=edge_id,
+            source_id=source_id,
+            target_id=target_id,
+            relation_type=relation_type,
+            weight=max(0.0, min(1.0, weight)),
+            provenance=provenance,
+            created_at_ms=int(time.time() * 1000),
+        )
+        await self._associations.add([edge.model_dump()])
+        return edge_id
+
+    async def get_neighbors(
+        self,
+        memory_id: str,
+        depth: int = 1,
+        relation_types: list[str] | None = None,
+        max_nodes: int = 50,
+    ) -> dict[str, list[dict[str, Any]]]:
+        await self._ensure_initialized()
+
+        visited: set[str] = set()
+        node_map: dict[str, dict[str, Any]] = {}
+        edge_map: dict[str, dict[str, Any]] = {}
+        queue = [memory_id]
+
+        relation_filter = ""
+        if relation_types:
+            types_str = ", ".join(f"'{_quote(t)}'" for t in relation_types)
+            relation_filter = f" AND relation_type IN ({types_str})"
+
+        for _ in range(max(0, depth) + 1):
+            if not queue or len(node_map) >= max_nodes:
+                break
+
+            next_queue: list[str] = []
+            for mid in queue:
+                if mid in visited:
+                    continue
+                visited.add(mid)
+
+                mem = await self.get(mid)
+                if mem and mid not in node_map:
+                    node_map[mid] = mem
+
+                out_query = self._scan(self._associations)
+                out_edges = await out_query.where(
+                    f"source_id = '{_quote(mid)}'{relation_filter}"
+                ).limit(max_nodes).to_list()
+
+                in_query = self._scan(self._associations)
+                in_edges = await in_query.where(
+                    f"target_id = '{_quote(mid)}'{relation_filter}"
+                ).limit(max_nodes).to_list()
+
+                for edge in out_edges + in_edges:
+                    edge_id = edge.get("id")
+                    if edge_id and edge_id not in edge_map:
+                        edge_map[edge_id] = edge
+
+                    sid = edge.get("source_id")
+                    tid = edge.get("target_id")
+                    if sid and sid not in visited:
+                        next_queue.append(sid)
+                    if tid and tid not in visited:
+                        next_queue.append(tid)
+
+                if len(node_map) >= max_nodes:
+                    break
+
+            queue = next_queue
+
+        return {"nodes": list(node_map.values()), "edges": list(edge_map.values())}
+
+    async def _expand_graph(self, seed_ids: list[str], depth: int = 1) -> list[dict[str, Any]]:
+        rows: dict[str, dict[str, Any]] = {}
+        for sid in seed_ids:
+            neighbors = await self.get_neighbors(sid, depth=depth, max_nodes=10)
+            for row in neighbors["nodes"]:
+                row_id = row.get("id")
+                if row_id and row_id not in rows:
+                    rows[row_id] = row
+        return list(rows.values())
+
+    async def record_access(self, memory_ids: list[str]) -> None:
+        await self._ensure_initialized()
+
+        now = int(time.time() * 1000)
+        for mid in memory_ids:
+            mem = await self.get(mid)
+            if not mem:
+                continue
+            await self._memories.update(
+                updates={
+                    "access_count": int(mem.get("access_count", 0)) + 1,
+                    "last_accessed_at_ms": now,
+                },
+                where=f"id = '{_quote(mid)}'",
+            )
+
+    async def stats(self) -> dict[str, Any]:
+        await self._ensure_initialized()
+
+        mem_query = self._scan(self._memories)
+        all_mems = await mem_query.limit(200_000).to_list()
+        edge_query = self._scan(self._associations)
+        all_edges = await edge_query.limit(200_000).to_list()
+
+        active_mems = [m for m in all_mems if int(m.get("forgotten", 0)) == 0]
+        type_counts = Counter(m.get("memory_type", "unknown") for m in active_mems)
+
+        return {
+            "total_memories": len(active_mems),
+            "total_edges": len(all_edges),
+            "by_type": dict(type_counts),
+            "forgotten": len(all_mems) - len(active_mems),
+        }
