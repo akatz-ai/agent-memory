@@ -2,7 +2,9 @@ EXTRACTION_PROMPT = """You are a memory extraction agent. Given a conversation t
 
 For each extracted memory, provide:
 - content: A clear, concise statement (1-2 sentences max)
-- memory_type: One of: fact, preference, decision, identity, event, observation, goal, todo
+- entry_type: One of: fact, decision, event, goal
+- memory_type: Optional detailed type (fact, preference, decision, identity, event, observation, goal, todo)
+- context_tag: Brief topic label (2-5 words)
 - importance: 0.0 to 1.0 (1.0 = critical, 0.5 = moderate, 0.1 = trivia)
 - entities: List of key entities mentioned (names, projects, tools, etc.)
 

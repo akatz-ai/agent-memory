@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import lancedb
 import pytest
+from lancedb.pydantic import LanceModel, Vector
+from pydantic import Field
 
 
 @pytest.mark.asyncio
@@ -149,3 +152,50 @@ async def test_store_recall_modes_and_access_tracking(store):
     stats = await store.stats()
     assert stats["total_memories"] == 3
     assert stats["by_type"]["decision"] == 1
+
+
+class LegacyMemoryRecord(LanceModel):
+    id: str
+    content: str
+    vector: Vector(512)
+    memory_type: str = "fact"
+    importance: float = 0.5
+    source: str = "conversation"
+    peer_key: str | None = None
+    entities: list[str] = Field(default_factory=list)
+    created_at_ms: int = 0
+    updated_at_ms: int = 0
+    last_accessed_at_ms: int | None = None
+    access_count: int = 0
+    forgotten: int = 0
+    version: int = 1
+
+
+@pytest.mark.asyncio
+async def test_schema_migration_adds_context_and_source_session_columns(tmp_path):
+    db_path = tmp_path / "legacy_db"
+    db = await lancedb.connect_async(str(db_path))
+    try:
+        await db.create_table("memories", schema=LegacyMemoryRecord)
+    finally:
+        db.close()
+
+    from conftest import FakeEmbedding
+    from agent_memory.store import MemoryGraphStore
+
+    migrated = MemoryGraphStore(db_path=str(db_path), embedding=FakeEmbedding())
+    await migrated.initialize()
+    schema = await migrated._memories.schema()  # type: ignore[union-attr]
+    assert "source_session" in schema.names
+    assert "context_tag" in schema.names
+
+    memory_id = await migrated.save(
+        content="Hybrid mode keeps files as source of truth.",
+        source_session="telegram:123",
+        context_tag="hybrid memory",
+    )
+    row = await migrated.get(memory_id)
+    assert row is not None
+    assert row.get("source_session") == "telegram:123"
+    assert row.get("context_tag") == "hybrid memory"
+    await migrated.close()

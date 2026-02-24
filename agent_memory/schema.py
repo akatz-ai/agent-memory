@@ -14,6 +14,7 @@ class MemoryRecord(LanceModel):
     importance: float = 0.5
     source: str = "conversation"
     source_session: str | None = None
+    context_tag: str | None = None
     peer_key: str | None = None
     entities: list[str] = Field(default_factory=list)
     created_at_ms: int = 0

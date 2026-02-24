@@ -8,6 +8,7 @@ from collections import Counter
 from typing import Any
 
 import lancedb
+import pyarrow as pa
 
 from agent_memory.protocols import EmbeddingProvider
 from agent_memory.schema import AssociationEdge, MemoryRecord
@@ -44,11 +45,28 @@ class MemoryGraphStore:
                 await self._memories.create_index("content", config=FTS())
             except Exception:
                 pass
+            await self._ensure_memory_columns()
 
         if "associations" not in table_names:
             self._associations = await self._db.create_table("associations", schema=AssociationEdge)
         else:
             self._associations = await self._db.open_table("associations")
+
+    async def _ensure_memory_columns(self) -> None:
+        if self._memories is None:
+            return
+
+        schema = await self._memories.schema()
+        existing = set(schema.names)
+        new_fields: list[pa.Field] = []
+
+        if "source_session" not in existing:
+            new_fields.append(pa.field("source_session", pa.string(), nullable=True))
+        if "context_tag" not in existing:
+            new_fields.append(pa.field("context_tag", pa.string(), nullable=True))
+
+        if new_fields:
+            await self._memories.add_columns(new_fields)
 
     async def close(self) -> None:
         if self._db is not None:
@@ -109,6 +127,7 @@ class MemoryGraphStore:
         importance: float = 0.5,
         source: str = "conversation",
         source_session: str | None = None,
+        context_tag: str | None = None,
         peer_key: str | None = None,
         entities: list[str] | None = None,
         associations: list[dict[str, Any]] | None = None,
@@ -127,6 +146,7 @@ class MemoryGraphStore:
             importance=max(0.0, min(1.0, importance)),
             source=source,
             source_session=source_session,
+            context_tag=context_tag,
             peer_key=peer_key,
             entities=entities or [],
             created_at_ms=now,

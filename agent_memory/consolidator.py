@@ -4,6 +4,7 @@ import json
 import re
 from typing import Any
 
+from agent_memory.content import content_to_text
 from agent_memory.prompts import EXTRACTION_PROMPT
 from agent_memory.protocols import LLMProvider
 from agent_memory.store import MemoryGraphStore
@@ -43,9 +44,22 @@ class MemoryConsolidator:
         self,
         messages: list[dict[str, Any]],
         peer_key: str | None = None,
+        source_session: str | None = None,
     ) -> dict[str, int]:
         extracted = await self.extract_from_messages(messages=messages, peer_key=peer_key)
+        return await self.index_extracted(
+            extracted=extracted,
+            peer_key=peer_key,
+            source_session=source_session,
+        )
 
+    async def index_extracted(
+        self,
+        extracted: list[dict[str, Any]],
+        peer_key: str | None = None,
+        source_session: str | None = None,
+        source: str = "consolidation",
+    ) -> dict[str, int]:
         added = 0
         updated = 0
         new_or_updated_ids: list[str] = []
@@ -75,7 +89,9 @@ class MemoryConsolidator:
                     content=content,
                     memory_type=candidate.get("memory_type", "fact"),
                     importance=self._coerce_importance(candidate.get("importance", 0.5)),
-                    source="consolidation",
+                    source=source,
+                    source_session=source_session,
+                    context_tag=self._coerce_context_tag(candidate.get("context_tag")),
                     peer_key=peer_key,
                     entities=self._normalize_entities(candidate.get("entities", [])),
                 )
@@ -140,7 +156,7 @@ class MemoryConsolidator:
         lines = []
         for msg in messages:
             role = msg.get("role", "unknown")
-            content = str(msg.get("content", ""))
+            content = content_to_text(msg.get("content", ""))
             lines.append(f"[{role}]: {content}")
         return "\n".join(lines)
 
@@ -156,8 +172,12 @@ class MemoryConsolidator:
             output.append(
                 {
                     "content": content,
-                    "memory_type": str(item.get("memory_type", "fact")),
+                    "entry_type": self._coerce_entry_type(item.get("entry_type", item.get("memory_type"))),
+                    "memory_type": self._coerce_memory_type(
+                        item.get("memory_type", item.get("entry_type", "fact"))
+                    ),
                     "importance": self._coerce_importance(item.get("importance", 0.5)),
+                    "context_tag": self._coerce_context_tag(item.get("context_tag")),
                     "entities": self._normalize_entities(item.get("entities", [])),
                 }
             )
@@ -197,3 +217,25 @@ class MemoryConsolidator:
         except (TypeError, ValueError):
             importance = 0.5
         return max(0.0, min(1.0, importance))
+
+    def _coerce_memory_type(self, value: Any) -> str:
+        text = str(value or "fact").strip().lower()
+        return text or "fact"
+
+    def _coerce_entry_type(self, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text in {"fact", "decision", "event", "goal"}:
+            return text
+        mapped = {
+            "preference": "fact",
+            "identity": "fact",
+            "observation": "event",
+            "todo": "goal",
+        }
+        return mapped.get(text, "fact")
+
+    def _coerce_context_tag(self, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None

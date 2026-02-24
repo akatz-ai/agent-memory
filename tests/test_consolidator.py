@@ -9,10 +9,12 @@ class ConsolidationLLM:
     async def complete(self, messages, model=None, temperature=0.0, max_tokens=500):
         return (
             "[{\"content\": \"ComfyGit release process requires changelog approval.\","
-            " \"memory_type\": \"decision\", \"importance\": 0.9,"
+            " \"memory_type\": \"decision\", \"entry_type\": \"decision\","
+            " \"context_tag\": \"release process\", \"importance\": 0.9,"
             " \"entities\": [\"ComfyGit\", \"release\"]},"
             " {\"content\": \"ComfyGit release process uses semantic tags for each publish.\","
-            " \"memory_type\": \"fact\", \"importance\": 0.8,"
+            " \"memory_type\": \"fact\", \"entry_type\": \"fact\","
+            " \"context_tag\": \"release process\", \"importance\": 0.8,"
             " \"entities\": [\"ComfyGit\", \"release\"]}]"
         )
 
@@ -30,7 +32,11 @@ async def test_extract_parsing_and_deduplication(store):
         {"role": "assistant", "content": "Changelog approval is required before semantic tagging."},
     ]
 
-    first = await consolidator.consolidate_session(messages, peer_key="discord:alpha")
+    first = await consolidator.consolidate_session(
+        messages,
+        peer_key="discord:alpha",
+        source_session="discord:alpha",
+    )
     assert first["added"] >= 1
     assert first["edges_created"] >= 1
 
@@ -43,6 +49,11 @@ async def test_extract_parsing_and_deduplication(store):
 
     stats_after_second = await store.stats()
     assert stats_after_second["total_memories"] == total_after_first
+
+    recalled = await store.recall(mode="recent", max_results=5, graph_depth=0)
+    assert recalled
+    assert any(row.get("source_session") == "discord:alpha" for row in recalled)
+    assert any(row.get("context_tag") == "release process" for row in recalled)
 
 
 @pytest.mark.asyncio
