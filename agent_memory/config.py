@@ -14,7 +14,7 @@ class EmbeddingConfig(BaseModel):
 class RetrievalConfig(BaseModel):
     enabled: bool = True
     model: str = "groq/llama-3.1-8b-instant"
-    max_context_words: int = 180
+    max_context_words: int = 320
     min_message_words: int = 3
 
 

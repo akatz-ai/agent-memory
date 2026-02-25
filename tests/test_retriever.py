@@ -27,6 +27,19 @@ async def test_should_retrieve_heuristics(store):
 
 
 @pytest.mark.asyncio
+async def test_should_retrieve_respects_min_message_words(store):
+    retriever = PreTurnRetriever(
+        store=store,
+        llm=CompressionLLM(),
+        model="groq/llama-3.1-8b-instant",
+        min_message_words=5,
+    )
+
+    assert retriever.should_retrieve("release process?") is False
+    assert retriever.should_retrieve("what is the release process now?") is True
+
+
+@pytest.mark.asyncio
 async def test_query_building_and_context_compression(store):
     await store.save(
         content="ComfyGit release process includes changelog review, semantic tagging, and final publish checks.",
@@ -64,6 +77,23 @@ async def test_query_building_and_context_compression(store):
 
     trivial = await retriever.retrieve_context("hi")
     assert trivial == ""
+
+
+@pytest.mark.asyncio
+async def test_retrieval_budget_adapts_to_prompt_headroom(store):
+    retriever = PreTurnRetriever(
+        store=store,
+        llm=CompressionLLM(),
+        model="groq/llama-3.1-8b-instant",
+        max_context_words=320,
+    )
+
+    tight = retriever._resolve_context_budget(120)
+    roomy = retriever._resolve_context_budget(2000)
+
+    assert tight >= 120
+    assert roomy > tight
+    assert roomy <= 900
 
 
 @pytest.mark.asyncio

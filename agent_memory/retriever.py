@@ -20,34 +20,46 @@ class PreTurnRetriever:
         store: MemoryGraphStore,
         llm: LLMProvider,
         model: str,
-        max_context_words: int = 180,
+        max_context_words: int = 320,
+        min_message_words: int = 3,
+        max_results: int = 12,
+        max_context_items: int = 12,
     ):
         self.store = store
         self.llm = llm
         self.model = model
-        self.max_context_words = max_context_words
+        self.max_context_words = max(1, int(max_context_words))
+        self.min_message_words = max(1, int(min_message_words))
+        self.max_results = max(1, int(max_results))
+        self.max_context_items = max(1, int(max_context_items))
 
     async def retrieve_context(
         self,
         current_message: str,
         recent_turns: list[dict[str, Any]] | None = None,
         peer_key: str | None = None,
+        prompt_headroom_words: int | None = None,
     ) -> str:
         if not self.should_retrieve(current_message):
             return ""
 
         search_query = self._build_search_query(current_message, recent_turns)
+        budget_words = self._resolve_context_budget(prompt_headroom_words)
         results = await self.store.recall(
             query=search_query,
             mode="hybrid",
             peer_key=peer_key,
-            max_results=8,
+            max_results=self.max_results,
             graph_depth=1,
         )
         if not results:
             return ""
 
-        return await self._compress_results(results, current_message)
+        return await self._compress_results(
+            results,
+            current_message,
+            budget_words=budget_words,
+        )
 
     def should_retrieve(self, message: str) -> bool:
         stripped = message.strip()
@@ -58,12 +70,27 @@ class PreTurnRetriever:
             return False
 
         words = stripped.split()
+        if len(words) < self.min_message_words:
+            return False
+
         if len(words) < 3:
             greeting = stripped.lower().rstrip("!.?")
             if greeting in {"hi", "hello", "hey", "ok", "thanks", "ty", "sure", "yes", "no", "k"}:
                 return False
 
         return True
+
+    def _resolve_context_budget(self, prompt_headroom_words: int | None) -> int:
+        base = self.max_context_words
+        if prompt_headroom_words is None:
+            return base
+
+        available = max(int(prompt_headroom_words), 0)
+        adaptive = int(available * 0.45)
+        # Keep retrieval useful even when prompt headroom estimate is tight.
+        floor = min(base, 120)
+        ceiling = max(base, 900)
+        return max(floor, min(ceiling, max(base, adaptive)))
 
     def _build_search_query(
         self,
@@ -115,7 +142,13 @@ class PreTurnRetriever:
                 terms.update(re.findall(r"[a-zA-Z0-9_]+", phrase.lower()))
         return terms
 
-    async def _compress_results(self, results: list[dict[str, Any]], message: str) -> str:
+    async def _compress_results(
+        self,
+        results: list[dict[str, Any]],
+        message: str,
+        *,
+        budget_words: int | None = None,
+    ) -> str:
         # Deterministic compression: avoid a second LLM hop for retrieval context.
         query_terms = self._query_terms(message)
 
@@ -144,18 +177,18 @@ class PreTurnRetriever:
         ranked = sorted(results, key=_score, reverse=True)
 
         lines: list[str] = []
-        for row in ranked[:8]:
+        for row in ranked[: self.max_context_items]:
             memory_type = row.get("memory_type", "fact")
             content = " ".join(str(row.get("content", "")).split())
             if not content:
                 continue
-            if len(content) > 300:
-                content = content[:299] + "…"
+            if len(content) > 420:
+                content = content[:419] + "…"
             lines.append(f"[{memory_type}] {content}")
 
         trimmed = " | ".join(lines)
         words = trimmed.split()
-        budget = max(int(self.max_context_words), 1)
+        budget = max(int(budget_words if budget_words is not None else self.max_context_words), 1)
         if len(words) <= budget:
             return trimmed
         return " ".join(words[:budget])
