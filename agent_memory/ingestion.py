@@ -58,7 +58,7 @@ class MemoryIngestionAgent:
 
             extracted = self._parse_response(response)
             for mem in extracted:
-                action = await self._deduplicate(mem)
+                action = await self._deduplicate(mem, peer_key=peer_key)
                 if action == "skip":
                     continue
 
@@ -181,7 +181,7 @@ class MemoryIngestionAgent:
 
         return chunks
 
-    async def _deduplicate(self, candidate: dict[str, Any]) -> str:
+    async def _deduplicate(self, candidate: dict[str, Any], peer_key: str | None = None) -> str:
         if self.dedup_threshold < 0:
             return "new"
 
@@ -189,7 +189,7 @@ class MemoryIngestionAgent:
         if not content:
             return "skip"
 
-        results = await self.store.vector_search(content, max_results=3)
+        results = await self.store.vector_search(content, max_results=3, peer_key=peer_key)
         if not results:
             return "new"
 

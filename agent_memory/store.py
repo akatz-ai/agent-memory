@@ -240,7 +240,7 @@ class MemoryGraphStore:
         filters = ["forgotten = 0"]
         if memory_type:
             filters.append(f"memory_type = '{_quote(memory_type)}'")
-        if peer_key:
+        if peer_key is not None:
             filters.append(f"peer_key = '{_quote(peer_key)}'")
         where_clause = " AND ".join(filters)
 
@@ -261,22 +261,44 @@ class MemoryGraphStore:
             if float(row.get("similarity_score", 0.0) or 0.0) >= score_threshold
         ]
 
-    async def vector_search(self, query: str, max_results: int = 10) -> list[dict[str, Any]]:
+    async def vector_search(
+        self,
+        query: str,
+        max_results: int = 10,
+        memory_type: str | None = None,
+        peer_key: str | None = None,
+    ) -> list[dict[str, Any]]:
         if max_results <= 0:
             return []
         await self._ensure_initialized()
 
         query_vector = await self._embedding.embed_one(query)
         vector_query = await self._search(self._memories, query_vector, query_type="vector")
-        return await vector_query.where("forgotten = 0").limit(max_results).to_list()
+        filters = ["forgotten = 0"]
+        if memory_type:
+            filters.append(f"memory_type = '{_quote(memory_type)}'")
+        if peer_key is not None:
+            filters.append(f"peer_key = '{_quote(peer_key)}'")
+        return await vector_query.where(" AND ".join(filters)).limit(max_results).to_list()
 
-    async def keyword_search(self, query: str, max_results: int = 10) -> list[dict[str, Any]]:
+    async def keyword_search(
+        self,
+        query: str,
+        max_results: int = 10,
+        memory_type: str | None = None,
+        peer_key: str | None = None,
+    ) -> list[dict[str, Any]]:
         if max_results <= 0:
             return []
         await self._ensure_initialized()
 
         fts_query = await self._search(self._memories, query, query_type="fts")
-        return await fts_query.where("forgotten = 0").limit(max_results).to_list()
+        filters = ["forgotten = 0"]
+        if memory_type:
+            filters.append(f"memory_type = '{_quote(memory_type)}'")
+        if peer_key is not None:
+            filters.append(f"peer_key = '{_quote(peer_key)}'")
+        return await fts_query.where(" AND ".join(filters)).limit(max_results).to_list()
 
     async def recall(
         self,
@@ -297,16 +319,26 @@ class MemoryGraphStore:
                 peer_key=peer_key,
             )
         elif mode == "vector" and query:
-            results = await self.vector_search(query=query, max_results=max_results)
+            results = await self.vector_search(
+                query=query,
+                max_results=max_results,
+                memory_type=memory_type,
+                peer_key=peer_key,
+            )
         elif mode == "keyword" and query:
-            results = await self.keyword_search(query=query, max_results=max_results)
+            results = await self.keyword_search(
+                query=query,
+                max_results=max_results,
+                memory_type=memory_type,
+                peer_key=peer_key,
+            )
         elif mode in {"recent", "important"}:
             base_query = self._scan(self._memories)
             limit = max(max_results * 5, 50)
             where_parts = ["forgotten = 0"]
             if memory_type:
                 where_parts.append(f"memory_type = '{_quote(memory_type)}'")
-            if peer_key:
+            if peer_key is not None:
                 where_parts.append(f"peer_key = '{_quote(peer_key)}'")
             rows = await base_query.where(" AND ".join(where_parts)).limit(limit).to_list()
             if mode == "recent":
@@ -324,7 +356,7 @@ class MemoryGraphStore:
 
         if graph_depth > 0:
             seed_ids = [row["id"] for row in results[:5] if row.get("id")]
-            graph_results = await self._expand_graph(seed_ids, depth=graph_depth)
+            graph_results = await self._expand_graph(seed_ids, depth=graph_depth, peer_key=peer_key)
             for row in graph_results:
                 row_id = row.get("id")
                 if row_id and row_id not in deduped:
@@ -363,6 +395,7 @@ class MemoryGraphStore:
         depth: int = 1,
         relation_types: list[str] | None = None,
         max_nodes: int = 50,
+        peer_key: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         await self._ensure_initialized()
 
@@ -387,8 +420,12 @@ class MemoryGraphStore:
                 visited.add(mid)
 
                 mem = await self.get(mid)
+                if peer_key is not None and mem and mem.get("peer_key") != peer_key:
+                    mem = None
                 if mem and mid not in node_map:
                     node_map[mid] = mem
+                if mem is None:
+                    continue
 
                 out_query = self._scan(self._associations)
                 out_edges = await out_query.where(
@@ -401,12 +438,25 @@ class MemoryGraphStore:
                 ).limit(max_nodes).to_list()
 
                 for edge in out_edges + in_edges:
+                    sid = edge.get("source_id")
+                    tid = edge.get("target_id")
+                    if peer_key is not None:
+                        if sid is None or tid is None:
+                            continue
+                        sid_mem = mem if sid == mid else await self.get(sid)
+                        tid_mem = mem if tid == mid else await self.get(tid)
+                        if (
+                            sid_mem is None
+                            or tid_mem is None
+                            or sid_mem.get("peer_key") != peer_key
+                            or tid_mem.get("peer_key") != peer_key
+                        ):
+                            continue
+
                     edge_id = edge.get("id")
                     if edge_id and edge_id not in edge_map:
                         edge_map[edge_id] = edge
 
-                    sid = edge.get("source_id")
-                    tid = edge.get("target_id")
                     if sid and sid not in visited:
                         next_queue.append(sid)
                     if tid and tid not in visited:
@@ -419,10 +469,15 @@ class MemoryGraphStore:
 
         return {"nodes": list(node_map.values()), "edges": list(edge_map.values())}
 
-    async def _expand_graph(self, seed_ids: list[str], depth: int = 1) -> list[dict[str, Any]]:
+    async def _expand_graph(
+        self,
+        seed_ids: list[str],
+        depth: int = 1,
+        peer_key: str | None = None,
+    ) -> list[dict[str, Any]]:
         rows: dict[str, dict[str, Any]] = {}
         for sid in seed_ids:
-            neighbors = await self.get_neighbors(sid, depth=depth, max_nodes=10)
+            neighbors = await self.get_neighbors(sid, depth=depth, max_nodes=10, peer_key=peer_key)
             for row in neighbors["nodes"]:
                 row_id = row.get("id")
                 if row_id and row_id not in rows:

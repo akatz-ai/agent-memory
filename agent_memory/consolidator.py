@@ -69,7 +69,7 @@ class MemoryConsolidator:
             if not content:
                 continue
 
-            action = await self._deduplicate(candidate)
+            action = await self._deduplicate(candidate, peer_key=peer_key)
             if action == "skip":
                 continue
 
@@ -101,12 +101,12 @@ class MemoryConsolidator:
         edges_created = await self._create_entity_edges(new_or_updated_ids)
         return {"added": added, "updated": updated, "edges_created": edges_created}
 
-    async def _deduplicate(self, candidate: dict[str, Any]) -> str:
+    async def _deduplicate(self, candidate: dict[str, Any], peer_key: str | None = None) -> str:
         content = candidate.get("content", "").strip()
         if not content:
             return "skip"
 
-        results = await self.store.vector_search(content, max_results=3)
+        results = await self.store.vector_search(content, max_results=3, peer_key=peer_key)
         if not results:
             return "new"
 

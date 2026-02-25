@@ -154,6 +154,41 @@ async def test_store_recall_modes_and_access_tracking(store):
     assert stats["by_type"]["decision"] == 1
 
 
+@pytest.mark.asyncio
+async def test_store_queries_respect_peer_key_scope(store):
+    alpha_id = await store.save(
+        content="Alpha peer memory about ComfyGit release checklist.",
+        peer_key="peer:alpha",
+    )
+    beta_id = await store.save(
+        content="Beta peer memory about ComfyGit release checklist.",
+        peer_key="peer:beta",
+    )
+    await store.associate(alpha_id, beta_id, relation_type="related_to", weight=0.8)
+
+    alpha_vector = await store.vector_search(
+        "ComfyGit release checklist",
+        max_results=10,
+        peer_key="peer:alpha",
+    )
+    assert {row["id"] for row in alpha_vector} == {alpha_id}
+
+    beta_keyword = await store.keyword_search(
+        "release checklist",
+        max_results=10,
+        peer_key="peer:beta",
+    )
+    assert {row["id"] for row in beta_keyword} == {beta_id}
+
+    alpha_recall = await store.recall(
+        query="ComfyGit release checklist",
+        mode="vector",
+        peer_key="peer:alpha",
+        graph_depth=2,
+        max_results=10,
+    )
+    assert {row["id"] for row in alpha_recall} == {alpha_id}
+
 class LegacyMemoryRecord(LanceModel):
     id: str
     content: str

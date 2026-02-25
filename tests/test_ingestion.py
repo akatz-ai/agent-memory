@@ -96,3 +96,24 @@ async def test_ingest_file_and_directory(store, tmp_path):
     search = await store.hybrid_search("ComfyGit release", max_results=5)
     assert search
     assert any("ComfyGit" in row["content"] for row in search)
+
+
+@pytest.mark.asyncio
+async def test_ingestion_dedup_is_peer_scoped(store, tmp_path):
+    agent = MemoryIngestionAgent(
+        store=store,
+        llm=IngestionLLM(),
+        model="groq/llama-3.1-8b-instant",
+        chunk_size_words=80,
+    )
+    file_path = tmp_path / "peer.md"
+    file_path.write_text(
+        "# Release\nComfyGit release process includes changelog review and semantic tags.",
+        encoding="utf-8",
+    )
+
+    first = await agent.ingest_file(file_path, peer_key="peer:alpha")
+    assert first["memories_added"] >= 1
+
+    second = await agent.ingest_file(file_path, peer_key="peer:beta")
+    assert second["memories_added"] >= 1
