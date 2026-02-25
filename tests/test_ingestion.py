@@ -96,6 +96,9 @@ async def test_ingest_file_and_directory(store, tmp_path):
     search = await store.hybrid_search("ComfyGit release", max_results=5)
     assert search
     assert any("ComfyGit" in row["content"] for row in search)
+    assert any(row.get("source_message_ids") for row in search)
+    assert any(row.get("source_turn_ids") for row in search)
+    assert any(row.get("extraction_run_id") for row in search)
 
 
 @pytest.mark.asyncio

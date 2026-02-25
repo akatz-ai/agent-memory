@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -41,11 +42,13 @@ class MemoryIngestionAgent:
     ) -> dict[str, int]:
         content = file_path.read_text(encoding="utf-8")
         chunks = self._chunk_markdown(content)
+        extraction_run_id = str(uuid.uuid4())
+        source_turn_ids = [f"ingest:{file_path.name}"]
 
         total_added = 0
         all_ids: list[str] = []
 
-        for chunk in chunks:
+        for chunk_index, chunk in enumerate(chunks):
             response = await self.llm.complete(
                 messages=[
                     {"role": "system", "content": INGESTION_PROMPT},
@@ -56,7 +59,12 @@ class MemoryIngestionAgent:
                 max_tokens=2000,
             )
 
-            extracted = self._parse_response(response)
+            extracted = self._parse_response(
+                response,
+                source_message_ids=[f"{file_path.name}#chunk-{chunk_index}"],
+                source_turn_ids=source_turn_ids,
+                extraction_run_id=extraction_run_id,
+            )
             for mem in extracted:
                 action = await self._deduplicate(mem, peer_key=peer_key)
                 if action == "skip":
@@ -69,6 +77,9 @@ class MemoryIngestionAgent:
                         content=mem["content"],
                         importance=mem.get("importance", 0.5),
                         memory_type=mem.get("memory_type", "fact"),
+                        source_message_ids=self._normalize_strings(mem.get("source_message_ids")),
+                        source_turn_ids=self._normalize_strings(mem.get("source_turn_ids")),
+                        extraction_run_id=self._coerce_optional_str(mem.get("extraction_run_id")),
                     )
                     all_ids.append(existing_id)
                     continue
@@ -78,6 +89,9 @@ class MemoryIngestionAgent:
                     memory_type=mem.get("memory_type", "fact"),
                     importance=mem.get("importance", 0.5),
                     source=source,
+                    source_message_ids=self._normalize_strings(mem.get("source_message_ids")),
+                    source_turn_ids=self._normalize_strings(mem.get("source_turn_ids")),
+                    extraction_run_id=self._coerce_optional_str(mem.get("extraction_run_id")),
                     peer_key=peer_key,
                     entities=mem.get("entities", []),
                 )
@@ -243,8 +257,18 @@ class MemoryIngestionAgent:
 
         return edges
 
-    def _parse_response(self, response: str) -> list[dict[str, Any]]:
+    def _parse_response(
+        self,
+        response: str,
+        *,
+        source_message_ids: list[str] | None = None,
+        source_turn_ids: list[str] | None = None,
+        extraction_run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         parsed = self._parse_json_array(response)
+        resolved_message_ids = list(source_message_ids or [])
+        resolved_turn_ids = list(source_turn_ids or [])
+        resolved_run_id = extraction_run_id or str(uuid.uuid4())
         output: list[dict[str, Any]] = []
         valid_types = {
             "fact",
@@ -287,6 +311,9 @@ class MemoryIngestionAgent:
                     "memory_type": memory_type,
                     "importance": importance,
                     "entities": entities,
+                    "source_message_ids": list(resolved_message_ids),
+                    "source_turn_ids": list(resolved_turn_ids),
+                    "extraction_run_id": resolved_run_id,
                 }
             )
 
@@ -343,3 +370,19 @@ class MemoryIngestionAgent:
         except (TypeError, ValueError):
             importance = 0.5
         return max(0.0, min(1.0, importance))
+
+    def _normalize_strings(self, values: Any) -> list[str]:
+        if not isinstance(values, list):
+            return []
+        out: list[str] = []
+        for value in values:
+            text = str(value).strip()
+            if text:
+                out.append(text)
+        return out
+
+    def _coerce_optional_str(self, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None

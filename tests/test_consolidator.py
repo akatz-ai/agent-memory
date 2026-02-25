@@ -60,6 +60,9 @@ async def test_extract_parsing_and_deduplication(store):
     assert recalled
     assert any(row.get("source_session") == "discord:alpha" for row in recalled)
     assert any(row.get("context_tag") == "release process" for row in recalled)
+    assert any(row.get("source_message_ids") for row in recalled)
+    assert any(row.get("source_turn_ids") for row in recalled)
+    assert any(row.get("extraction_run_id") for row in recalled)
 
 
 @pytest.mark.asyncio

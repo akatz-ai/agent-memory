@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from typing import Any
 
 from agent_memory.content import content_to_text
@@ -28,6 +29,8 @@ class MemoryConsolidator:
         messages: list[dict[str, Any]],
         peer_key: str | None = None,
     ) -> list[dict[str, Any]]:
+        source_message_ids, source_turn_ids = self._collect_provenance(messages)
+        extraction_run_id = str(uuid.uuid4())
         transcript = self._format_transcript(messages)
         response = await self.llm.complete(
             messages=[
@@ -38,7 +41,12 @@ class MemoryConsolidator:
             temperature=0.0,
             max_tokens=2000,
         )
-        return self._parse_extraction_response(response)
+        return self._parse_extraction_response(
+            response,
+            source_message_ids=source_message_ids,
+            source_turn_ids=source_turn_ids,
+            extraction_run_id=extraction_run_id,
+        )
 
     async def consolidate_session(
         self,
@@ -80,6 +88,9 @@ class MemoryConsolidator:
                     content=content,
                     importance=self._coerce_importance(candidate.get("importance", 0.5)),
                     memory_type=candidate.get("memory_type", "fact"),
+                    source_message_ids=self._normalize_strings(candidate.get("source_message_ids")),
+                    source_turn_ids=self._normalize_strings(candidate.get("source_turn_ids")),
+                    extraction_run_id=self._coerce_optional_str(candidate.get("extraction_run_id")),
                 )
                 if ok:
                     updated += 1
@@ -92,6 +103,9 @@ class MemoryConsolidator:
                     source=source,
                     source_session=source_session,
                     context_tag=self._coerce_context_tag(candidate.get("context_tag")),
+                    source_message_ids=self._normalize_strings(candidate.get("source_message_ids")),
+                    source_turn_ids=self._normalize_strings(candidate.get("source_turn_ids")),
+                    extraction_run_id=self._coerce_optional_str(candidate.get("extraction_run_id")),
                     peer_key=peer_key,
                     entities=self._normalize_entities(candidate.get("entities", [])),
                 )
@@ -160,8 +174,18 @@ class MemoryConsolidator:
             lines.append(f"[{role}]: {content}")
         return "\n".join(lines)
 
-    def _parse_extraction_response(self, response: str) -> list[dict[str, Any]]:
+    def _parse_extraction_response(
+        self,
+        response: str,
+        *,
+        source_message_ids: list[str] | None = None,
+        source_turn_ids: list[str] | None = None,
+        extraction_run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         parsed = self._parse_json_array(response)
+        resolved_message_ids = list(source_message_ids or [])
+        resolved_turn_ids = list(source_turn_ids or [])
+        resolved_run_id = extraction_run_id or str(uuid.uuid4())
         output: list[dict[str, Any]] = []
         for item in parsed:
             if not isinstance(item, dict):
@@ -179,9 +203,38 @@ class MemoryConsolidator:
                     "importance": self._coerce_importance(item.get("importance", 0.5)),
                     "context_tag": self._coerce_context_tag(item.get("context_tag")),
                     "entities": self._normalize_entities(item.get("entities", [])),
+                    "source_message_ids": list(resolved_message_ids),
+                    "source_turn_ids": list(resolved_turn_ids),
+                    "extraction_run_id": resolved_run_id,
                 }
             )
         return output
+
+    def _collect_provenance(self, messages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        source_message_ids: list[str] = []
+        source_turn_ids: list[str] = []
+        seen_message_ids: set[str] = set()
+        seen_turn_ids: set[str] = set()
+        turn_counter = 0
+
+        for idx, msg in enumerate(messages):
+            if str(msg.get("role") or "").lower() == "user":
+                turn_counter += 1
+            turn_id = self._coerce_optional_str(msg.get("turn_id")) or f"turn-{max(turn_counter, 1)}"
+            if turn_id not in seen_turn_ids:
+                source_turn_ids.append(turn_id)
+                seen_turn_ids.add(turn_id)
+
+            message_id = (
+                self._coerce_optional_str(msg.get("message_id"))
+                or self._coerce_optional_str(msg.get("id"))
+                or f"msg-{idx}"
+            )
+            if message_id not in seen_message_ids:
+                source_message_ids.append(message_id)
+                seen_message_ids.add(message_id)
+
+        return source_message_ids, source_turn_ids
 
     def _parse_json_array(self, raw: str) -> list[Any]:
         candidate = raw.strip()
@@ -211,6 +264,16 @@ class MemoryConsolidator:
                 out.append(text)
         return out
 
+    def _normalize_strings(self, values: Any) -> list[str]:
+        if not isinstance(values, list):
+            return []
+        out: list[str] = []
+        for value in values:
+            text = str(value).strip()
+            if text:
+                out.append(text)
+        return out
+
     def _coerce_importance(self, value: Any) -> float:
         try:
             importance = float(value)
@@ -235,6 +298,12 @@ class MemoryConsolidator:
         return mapped.get(text, "fact")
 
     def _coerce_context_tag(self, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    def _coerce_optional_str(self, value: Any) -> str | None:
         if value is None:
             return None
         text = str(value).strip()

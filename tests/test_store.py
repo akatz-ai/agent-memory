@@ -223,14 +223,23 @@ async def test_schema_migration_adds_context_and_source_session_columns(tmp_path
     schema = await migrated._memories.schema()  # type: ignore[union-attr]
     assert "source_session" in schema.names
     assert "context_tag" in schema.names
+    assert "source_message_ids" in schema.names
+    assert "source_turn_ids" in schema.names
+    assert "extraction_run_id" in schema.names
 
     memory_id = await migrated.save(
         content="Hybrid mode keeps files as source of truth.",
         source_session="telegram:123",
         context_tag="hybrid memory",
+        source_message_ids=["msg-1", "msg-2"],
+        source_turn_ids=["turn-1"],
+        extraction_run_id="run-abc",
     )
     row = await migrated.get(memory_id)
     assert row is not None
     assert row.get("source_session") == "telegram:123"
     assert row.get("context_tag") == "hybrid memory"
+    assert row.get("source_message_ids") == ["msg-1", "msg-2"]
+    assert row.get("source_turn_ids") == ["turn-1"]
+    assert row.get("extraction_run_id") == "run-abc"
     await migrated.close()

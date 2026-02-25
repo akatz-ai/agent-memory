@@ -15,6 +15,9 @@ class MemoryRecord(LanceModel):
     source: str = "conversation"
     source_session: str | None = None
     context_tag: str | None = None
+    source_message_ids: list[str] = Field(default_factory=list)
+    source_turn_ids: list[str] = Field(default_factory=list)
+    extraction_run_id: str | None = None
     peer_key: str | None = None
     entities: list[str] = Field(default_factory=list)
     created_at_ms: int = 0

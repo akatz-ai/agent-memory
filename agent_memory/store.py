@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import time
 import uuid
@@ -64,6 +65,16 @@ class MemoryGraphStore:
             new_fields.append(pa.field("source_session", pa.string(), nullable=True))
         if "context_tag" not in existing:
             new_fields.append(pa.field("context_tag", pa.string(), nullable=True))
+        if "source_message_ids" not in existing:
+            # Older LanceDB versions may stall on add_columns(list<utf8>); use JSON text for migration.
+            new_fields.append(pa.field("source_message_ids", pa.string(), nullable=True))
+        if "source_turn_ids" not in existing:
+            # Older LanceDB versions may stall on add_columns(list<utf8>); use JSON text for migration.
+            new_fields.append(pa.field("source_turn_ids", pa.string(), nullable=True))
+        if "extraction_run_id" not in existing:
+            new_fields.append(pa.field("extraction_run_id", pa.string(), nullable=True))
+        if "peer_key" not in existing:
+            new_fields.append(pa.field("peer_key", pa.string(), nullable=True))
 
         if new_fields:
             await self._memories.add_columns(new_fields)
@@ -84,6 +95,48 @@ class MemoryGraphStore:
 
     def _scan(self, table: Any) -> Any:
         return table.query()
+
+    async def _column_is_string(self, column_name: str) -> bool:
+        if self._memories is None:
+            return False
+        schema = await self._memories.schema()
+        try:
+            field = schema.field(column_name)
+        except KeyError:
+            return False
+        return pa.types.is_string(field.type) or pa.types.is_large_string(field.type)
+
+    @staticmethod
+    def _encode_provenance(value: list[str], store_as_string: bool) -> list[str] | str:
+        cleaned = [str(v).strip() for v in value if str(v).strip()]
+        if store_as_string:
+            return json.dumps(cleaned, ensure_ascii=False)
+        return cleaned
+
+    @staticmethod
+    def _coerce_provenance_list(value: Any) -> list[str]:
+        if isinstance(value, list):
+            return [str(v).strip() for v in value if str(v).strip()]
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                return [text]
+            if isinstance(parsed, list):
+                return [str(v).strip() for v in parsed if str(v).strip()]
+            return [str(parsed).strip()] if str(parsed).strip() else []
+        return []
+
+    def _decode_provenance_fields(self, row: dict[str, Any]) -> dict[str, Any]:
+        decoded = dict(row)
+        decoded["source_message_ids"] = self._coerce_provenance_list(
+            decoded.get("source_message_ids")
+        )
+        decoded["source_turn_ids"] = self._coerce_provenance_list(decoded.get("source_turn_ids"))
+        return decoded
 
     @staticmethod
     def _distance_to_similarity(distance: float) -> float:
@@ -128,6 +181,9 @@ class MemoryGraphStore:
         source: str = "conversation",
         source_session: str | None = None,
         context_tag: str | None = None,
+        source_message_ids: list[str] | None = None,
+        source_turn_ids: list[str] | None = None,
+        extraction_run_id: str | None = None,
         peer_key: str | None = None,
         entities: list[str] | None = None,
         associations: list[dict[str, Any]] | None = None,
@@ -137,6 +193,8 @@ class MemoryGraphStore:
         memory_id = str(uuid.uuid4())
         now = int(time.time() * 1000)
         vector = await self._embedding.embed_one(content)
+        message_ids_as_string = await self._column_is_string("source_message_ids")
+        turn_ids_as_string = await self._column_is_string("source_turn_ids")
 
         record = MemoryRecord(
             id=memory_id,
@@ -147,12 +205,24 @@ class MemoryGraphStore:
             source=source,
             source_session=source_session,
             context_tag=context_tag,
+            source_message_ids=[],
+            source_turn_ids=[],
+            extraction_run_id=extraction_run_id,
             peer_key=peer_key,
             entities=entities or [],
             created_at_ms=now,
             updated_at_ms=now,
         )
-        await self._memories.add([record.model_dump()])
+        payload = record.model_dump()
+        payload["source_message_ids"] = self._encode_provenance(
+            list(source_message_ids or []),
+            store_as_string=message_ids_as_string,
+        )
+        payload["source_turn_ids"] = self._encode_provenance(
+            list(source_turn_ids or []),
+            store_as_string=turn_ids_as_string,
+        )
+        await self._memories.add([payload])
 
         if associations:
             for assoc in associations:
@@ -175,6 +245,9 @@ class MemoryGraphStore:
         content: str | None = None,
         importance: float | None = None,
         memory_type: str | None = None,
+        source_message_ids: list[str] | None = None,
+        source_turn_ids: list[str] | None = None,
+        extraction_run_id: str | None = None,
     ) -> bool:
         await self._ensure_initialized()
 
@@ -193,6 +266,22 @@ class MemoryGraphStore:
             updates["importance"] = max(0.0, min(1.0, importance))
         if memory_type is not None:
             updates["memory_type"] = memory_type
+        if source_message_ids is not None:
+            prior = self._coerce_provenance_list(existing.get("source_message_ids"))
+            merged = list(dict.fromkeys(prior + [str(v) for v in source_message_ids if str(v).strip()]))
+            updates["source_message_ids"] = self._encode_provenance(
+                merged,
+                store_as_string=await self._column_is_string("source_message_ids"),
+            )
+        if source_turn_ids is not None:
+            prior = self._coerce_provenance_list(existing.get("source_turn_ids"))
+            merged = list(dict.fromkeys(prior + [str(v) for v in source_turn_ids if str(v).strip()]))
+            updates["source_turn_ids"] = self._encode_provenance(
+                merged,
+                store_as_string=await self._column_is_string("source_turn_ids"),
+            )
+        if extraction_run_id is not None:
+            updates["extraction_run_id"] = str(extraction_run_id)
 
         await self._memories.update(updates=updates, where=f"id = '{_quote(memory_id)}'")
         return True
@@ -219,7 +308,7 @@ class MemoryGraphStore:
 
         query = self._scan(self._memories)
         results = await query.where(f"id = '{_quote(memory_id)}'").limit(1).to_list()
-        return results[0] if results else None
+        return self._decode_provenance_fields(results[0]) if results else None
 
     async def hybrid_search(
         self,
@@ -256,7 +345,7 @@ class MemoryGraphStore:
         scored_results = self._attach_similarity_scores(results)
         score_threshold = max(0.0, float(min_score))
         return [
-            row
+            self._decode_provenance_fields(row)
             for row in scored_results
             if float(row.get("similarity_score", 0.0) or 0.0) >= score_threshold
         ]
@@ -279,7 +368,8 @@ class MemoryGraphStore:
             filters.append(f"memory_type = '{_quote(memory_type)}'")
         if peer_key is not None:
             filters.append(f"peer_key = '{_quote(peer_key)}'")
-        return await vector_query.where(" AND ".join(filters)).limit(max_results).to_list()
+        rows = await vector_query.where(" AND ".join(filters)).limit(max_results).to_list()
+        return [self._decode_provenance_fields(row) for row in rows]
 
     async def keyword_search(
         self,
@@ -298,7 +388,8 @@ class MemoryGraphStore:
             filters.append(f"memory_type = '{_quote(memory_type)}'")
         if peer_key is not None:
             filters.append(f"peer_key = '{_quote(peer_key)}'")
-        return await fts_query.where(" AND ".join(filters)).limit(max_results).to_list()
+        rows = await fts_query.where(" AND ".join(filters)).limit(max_results).to_list()
+        return [self._decode_provenance_fields(row) for row in rows]
 
     async def recall(
         self,
@@ -345,7 +436,7 @@ class MemoryGraphStore:
                 rows.sort(key=lambda r: r.get("created_at_ms", 0), reverse=True)
             else:
                 rows.sort(key=lambda r: r.get("importance", 0.0), reverse=True)
-            results = rows[:max_results]
+            results = [self._decode_provenance_fields(row) for row in rows[:max_results]]
         else:
             results = []
 
