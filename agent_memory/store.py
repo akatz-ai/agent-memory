@@ -23,9 +23,39 @@ class MemoryGraphStore:
     def __init__(self, db_path: str, embedding: EmbeddingProvider):
         self._db_path = db_path
         self._embedding = embedding
+        self._assert_embedding_dimensions()
         self._db = None
         self._memories = None
         self._associations = None
+
+    @staticmethod
+    def _schema_vector_dimensions() -> int:
+        vector_schema = (
+            MemoryRecord.model_json_schema()
+            .get("properties", {})
+            .get("vector", {})
+        )
+        min_items = vector_schema.get("minItems")
+        max_items = vector_schema.get("maxItems")
+        if isinstance(min_items, int) and isinstance(max_items, int) and min_items == max_items:
+            return min_items
+        raise ValueError("Unable to resolve fixed vector dimensions from MemoryRecord schema")
+
+    def _assert_embedding_dimensions(self) -> None:
+        expected = self._schema_vector_dimensions()
+        actual_raw = getattr(self._embedding, "dimensions", None)
+        try:
+            actual = int(actual_raw)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Embedding provider dimensions must be an integer, got {actual_raw!r}"
+            ) from None
+
+        if actual != expected:
+            raise ValueError(
+                f"Embedding dimension mismatch: provider configured for {actual}, "
+                f"but MemoryRecord.vector schema requires {expected}."
+            )
 
     async def initialize(self) -> None:
         db_path = os.path.expanduser(self._db_path)

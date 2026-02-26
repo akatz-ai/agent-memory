@@ -6,6 +6,14 @@ from lancedb.pydantic import LanceModel, Vector
 from pydantic import Field
 
 
+def test_store_init_rejects_embedding_dimension_mismatch(tmp_path):
+    from conftest import FakeEmbedding
+    from agent_memory.store import MemoryGraphStore
+
+    with pytest.raises(ValueError, match="Embedding dimension mismatch"):
+        MemoryGraphStore(db_path=str(tmp_path / "db"), embedding=FakeEmbedding(dimensions=384))
+
+
 @pytest.mark.asyncio
 async def test_store_crud_soft_delete_and_stats(store):
     memory_id = await store.save(
