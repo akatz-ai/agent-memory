@@ -214,12 +214,23 @@ class LegacyMemoryRecord(LanceModel):
     version: int = 1
 
 
+class LegacyAssociationEdge(LanceModel):
+    id: str
+    source_id: str
+    target_id: str
+    relation_type: str = "related_to"
+    weight: float = 1.0
+    provenance: str | None = None
+    created_at_ms: int = 0
+
+
 @pytest.mark.asyncio
 async def test_schema_migration_adds_context_and_source_session_columns(tmp_path):
     db_path = tmp_path / "legacy_db"
     db = await lancedb.connect_async(str(db_path))
     try:
         await db.create_table("memories", schema=LegacyMemoryRecord)
+        await db.create_table("associations", schema=LegacyAssociationEdge)
     finally:
         db.close()
 
@@ -234,6 +245,12 @@ async def test_schema_migration_adds_context_and_source_session_columns(tmp_path
     assert "source_message_ids" in schema.names
     assert "source_turn_ids" in schema.names
     assert "extraction_run_id" in schema.names
+    assert "agent_id" in schema.names
+    assert "visibility" in schema.names
+
+    assoc_schema = await migrated._associations.schema()  # type: ignore[union-attr]
+    assert "agent_id" in assoc_schema.names
+    assert "visibility" in assoc_schema.names
 
     memory_id = await migrated.save(
         content="Hybrid mode keeps files as source of truth.",
@@ -251,3 +268,32 @@ async def test_schema_migration_adds_context_and_source_session_columns(tmp_path
     assert row.get("source_turn_ids") == ["turn-1"]
     assert row.get("extraction_run_id") == "run-abc"
     await migrated.close()
+
+
+@pytest.mark.asyncio
+async def test_store_recall_supports_cross_session_agent_tenancy(store):
+    memory_id = await store.save(
+        content="Cross-session memory for agent test-agent.",
+        peer_key="session:a",
+        agent_id="test-agent",
+    )
+
+    same_agent = await store.recall(
+        query="Cross-session memory",
+        mode="vector",
+        peer_key="session:b",
+        agent_id="test-agent",
+        graph_depth=0,
+        max_results=10,
+    )
+    assert memory_id in {row["id"] for row in same_agent}
+
+    different_agent = await store.recall(
+        query="Cross-session memory",
+        mode="vector",
+        peer_key="session:b",
+        agent_id="other-agent",
+        graph_depth=0,
+        max_results=10,
+    )
+    assert memory_id not in {row["id"] for row in different_agent}

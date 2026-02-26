@@ -19,6 +19,9 @@ class MemoryRecord(LanceModel):
     source_turn_ids: list[str] = Field(default_factory=list)
     extraction_run_id: str | None = None
     peer_key: str | None = None
+    agent_id: str | None = None
+    # Keep this as str because LanceDB's pydantic bridge does not support Literal types.
+    visibility: str = "private"
     entities: list[str] = Field(default_factory=list)
     created_at_ms: int = 0
     updated_at_ms: int = 0
@@ -37,4 +40,7 @@ class AssociationEdge(LanceModel):
     relation_type: str = "related_to"
     weight: float = 1.0
     provenance: str | None = None
+    agent_id: str | None = None
+    # Keep this as str because LanceDB's pydantic bridge does not support Literal types.
+    visibility: str = "private"
     created_at_ms: int = 0

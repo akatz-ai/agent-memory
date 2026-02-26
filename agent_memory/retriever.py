@@ -38,6 +38,7 @@ class PreTurnRetriever:
         current_message: str,
         recent_turns: list[dict[str, Any]] | None = None,
         peer_key: str | None = None,
+        agent_id: str | None = None,
         prompt_headroom_words: int | None = None,
     ) -> str:
         if not self.should_retrieve(current_message):
@@ -49,6 +50,7 @@ class PreTurnRetriever:
             query=search_query,
             mode="hybrid",
             peer_key=peer_key,
+            agent_id=agent_id,
             max_results=self.max_results,
             graph_depth=1,
         )

@@ -53,12 +53,16 @@ class MemoryConsolidator:
         messages: list[dict[str, Any]],
         peer_key: str | None = None,
         source_session: str | None = None,
+        agent_id: str | None = None,
+        visibility: str = "private",
     ) -> dict[str, int]:
         extracted = await self.extract_from_messages(messages=messages, peer_key=peer_key)
         return await self.index_extracted(
             extracted=extracted,
             peer_key=peer_key,
             source_session=source_session,
+            agent_id=agent_id,
+            visibility=visibility,
         )
 
     async def index_extracted(
@@ -66,6 +70,8 @@ class MemoryConsolidator:
         extracted: list[dict[str, Any]],
         peer_key: str | None = None,
         source_session: str | None = None,
+        agent_id: str | None = None,
+        visibility: str = "private",
         source: str = "consolidation",
     ) -> dict[str, int]:
         added = 0
@@ -77,7 +83,7 @@ class MemoryConsolidator:
             if not content:
                 continue
 
-            action = await self._deduplicate(candidate, peer_key=peer_key)
+            action = await self._deduplicate(candidate, peer_key=peer_key, agent_id=agent_id)
             if action == "skip":
                 continue
 
@@ -107,20 +113,36 @@ class MemoryConsolidator:
                     source_turn_ids=self._normalize_strings(candidate.get("source_turn_ids")),
                     extraction_run_id=self._coerce_optional_str(candidate.get("extraction_run_id")),
                     peer_key=peer_key,
+                    agent_id=agent_id,
+                    visibility=visibility,
                     entities=self._normalize_entities(candidate.get("entities", [])),
                 )
                 added += 1
                 new_or_updated_ids.append(memory_id)
 
-        edges_created = await self._create_entity_edges(new_or_updated_ids)
+        edges_created = await self._create_entity_edges(
+            new_or_updated_ids,
+            agent_id=agent_id,
+            visibility=visibility,
+        )
         return {"added": added, "updated": updated, "edges_created": edges_created}
 
-    async def _deduplicate(self, candidate: dict[str, Any], peer_key: str | None = None) -> str:
+    async def _deduplicate(
+        self,
+        candidate: dict[str, Any],
+        peer_key: str | None = None,
+        agent_id: str | None = None,
+    ) -> str:
         content = candidate.get("content", "").strip()
         if not content:
             return "skip"
 
-        results = await self.store.vector_search(content, max_results=3, peer_key=peer_key)
+        results = await self.store.vector_search(
+            content,
+            max_results=3,
+            peer_key=peer_key,
+            agent_id=agent_id,
+        )
         if not results:
             return "new"
 
@@ -130,7 +152,12 @@ class MemoryConsolidator:
             return f"update:{top['id']}"
         return "new"
 
-    async def _create_entity_edges(self, memory_ids: list[str]) -> int:
+    async def _create_entity_edges(
+        self,
+        memory_ids: list[str],
+        agent_id: str | None = None,
+        visibility: str = "private",
+    ) -> int:
         mems: list[dict[str, Any]] = []
         for memory_id in memory_ids:
             mem = await self.store.get(memory_id)
@@ -161,6 +188,8 @@ class MemoryConsolidator:
                     relation_type="related_to",
                     weight=min(1.0, len(shared) * 0.3),
                     provenance="entity_overlap",
+                    agent_id=agent_id,
+                    visibility=visibility,
                 )
                 edges += 1
 

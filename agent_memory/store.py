@@ -82,6 +82,7 @@ class MemoryGraphStore:
             self._associations = await self._db.create_table("associations", schema=AssociationEdge)
         else:
             self._associations = await self._db.open_table("associations")
+            await self._ensure_association_columns()
 
     async def _ensure_memory_columns(self) -> None:
         if self._memories is None:
@@ -105,9 +106,37 @@ class MemoryGraphStore:
             new_fields.append(pa.field("extraction_run_id", pa.string(), nullable=True))
         if "peer_key" not in existing:
             new_fields.append(pa.field("peer_key", pa.string(), nullable=True))
+        if "agent_id" not in existing:
+            new_fields.append(pa.field("agent_id", pa.string(), nullable=True))
+        if "visibility" not in existing:
+            new_fields.append(pa.field("visibility", pa.string(), nullable=True))
 
         if new_fields:
             await self._memories.add_columns(new_fields)
+        await self._memories.update(
+            updates={"visibility": "private"},
+            where="visibility IS NULL",
+        )
+
+    async def _ensure_association_columns(self) -> None:
+        if self._associations is None:
+            return
+
+        schema = await self._associations.schema()
+        existing = set(schema.names)
+        new_fields: list[pa.Field] = []
+
+        if "agent_id" not in existing:
+            new_fields.append(pa.field("agent_id", pa.string(), nullable=True))
+        if "visibility" not in existing:
+            new_fields.append(pa.field("visibility", pa.string(), nullable=True))
+
+        if new_fields:
+            await self._associations.add_columns(new_fields)
+        await self._associations.update(
+            updates={"visibility": "private"},
+            where="visibility IS NULL",
+        )
 
     async def close(self) -> None:
         if self._db is not None:
@@ -166,7 +195,35 @@ class MemoryGraphStore:
             decoded.get("source_message_ids")
         )
         decoded["source_turn_ids"] = self._coerce_provenance_list(decoded.get("source_turn_ids"))
+        decoded["visibility"] = self._normalize_visibility(decoded.get("visibility"))
         return decoded
+
+    @staticmethod
+    def _normalize_visibility(value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text in {"private", "shared", "global"}:
+            return text
+        return "private"
+
+    @staticmethod
+    def _memory_visible_to_agent(row: dict[str, Any] | None, agent_id: str | None) -> bool:
+        if row is None:
+            return False
+        if agent_id is None:
+            return True
+        row_agent_id = str(row.get("agent_id") or "")
+        visibility = MemoryGraphStore._normalize_visibility(row.get("visibility"))
+        return visibility == "global" or row_agent_id == agent_id
+
+    @staticmethod
+    def _edge_visible_to_agent(row: dict[str, Any] | None, agent_id: str | None) -> bool:
+        if row is None:
+            return False
+        if agent_id is None:
+            return True
+        row_agent_id = str(row.get("agent_id") or "")
+        visibility = MemoryGraphStore._normalize_visibility(row.get("visibility"))
+        return visibility == "global" or row_agent_id == agent_id
 
     @staticmethod
     def _distance_to_similarity(distance: float) -> float:
@@ -215,6 +272,8 @@ class MemoryGraphStore:
         source_turn_ids: list[str] | None = None,
         extraction_run_id: str | None = None,
         peer_key: str | None = None,
+        agent_id: str | None = None,
+        visibility: str = "private",
         entities: list[str] | None = None,
         associations: list[dict[str, Any]] | None = None,
     ) -> str:
@@ -239,6 +298,8 @@ class MemoryGraphStore:
             source_turn_ids=[],
             extraction_run_id=extraction_run_id,
             peer_key=peer_key,
+            agent_id=agent_id,
+            visibility=self._normalize_visibility(visibility),
             entities=entities or [],
             created_at_ms=now,
             updated_at_ms=now,
@@ -265,6 +326,8 @@ class MemoryGraphStore:
                     relation_type=assoc.get("relation_type", "related_to"),
                     weight=float(assoc.get("weight", 1.0)),
                     provenance=assoc.get("provenance"),
+                    agent_id=agent_id,
+                    visibility=self._normalize_visibility(visibility),
                 )
 
         return memory_id
@@ -346,6 +409,7 @@ class MemoryGraphStore:
         max_results: int = 10,
         memory_type: str | None = None,
         peer_key: str | None = None,
+        agent_id: str | None = None,
         min_score: float = 0.3,
     ) -> list[dict[str, Any]]:
         if max_results <= 0:
@@ -359,7 +423,11 @@ class MemoryGraphStore:
         filters = ["forgotten = 0"]
         if memory_type:
             filters.append(f"memory_type = '{_quote(memory_type)}'")
-        if peer_key is not None:
+        if agent_id is not None:
+            filters.append(
+                f"(agent_id = '{_quote(agent_id)}' OR visibility = 'global')"
+            )
+        elif peer_key is not None:
             filters.append(f"peer_key = '{_quote(peer_key)}'")
         where_clause = " AND ".join(filters)
 
@@ -386,6 +454,7 @@ class MemoryGraphStore:
         max_results: int = 10,
         memory_type: str | None = None,
         peer_key: str | None = None,
+        agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if max_results <= 0:
             return []
@@ -396,7 +465,11 @@ class MemoryGraphStore:
         filters = ["forgotten = 0"]
         if memory_type:
             filters.append(f"memory_type = '{_quote(memory_type)}'")
-        if peer_key is not None:
+        if agent_id is not None:
+            filters.append(
+                f"(agent_id = '{_quote(agent_id)}' OR visibility = 'global')"
+            )
+        elif peer_key is not None:
             filters.append(f"peer_key = '{_quote(peer_key)}'")
         rows = await vector_query.where(" AND ".join(filters)).limit(max_results).to_list()
         return [self._decode_provenance_fields(row) for row in rows]
@@ -407,6 +480,7 @@ class MemoryGraphStore:
         max_results: int = 10,
         memory_type: str | None = None,
         peer_key: str | None = None,
+        agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if max_results <= 0:
             return []
@@ -416,7 +490,11 @@ class MemoryGraphStore:
         filters = ["forgotten = 0"]
         if memory_type:
             filters.append(f"memory_type = '{_quote(memory_type)}'")
-        if peer_key is not None:
+        if agent_id is not None:
+            filters.append(
+                f"(agent_id = '{_quote(agent_id)}' OR visibility = 'global')"
+            )
+        elif peer_key is not None:
             filters.append(f"peer_key = '{_quote(peer_key)}'")
         rows = await fts_query.where(" AND ".join(filters)).limit(max_results).to_list()
         return [self._decode_provenance_fields(row) for row in rows]
@@ -427,6 +505,7 @@ class MemoryGraphStore:
         mode: str = "hybrid",
         memory_type: str | None = None,
         peer_key: str | None = None,
+        agent_id: str | None = None,
         max_results: int = 10,
         graph_depth: int = 1,
     ) -> list[dict[str, Any]]:
@@ -438,6 +517,7 @@ class MemoryGraphStore:
                 max_results=max_results,
                 memory_type=memory_type,
                 peer_key=peer_key,
+                agent_id=agent_id,
             )
         elif mode == "vector" and query:
             results = await self.vector_search(
@@ -445,6 +525,7 @@ class MemoryGraphStore:
                 max_results=max_results,
                 memory_type=memory_type,
                 peer_key=peer_key,
+                agent_id=agent_id,
             )
         elif mode == "keyword" and query:
             results = await self.keyword_search(
@@ -452,6 +533,7 @@ class MemoryGraphStore:
                 max_results=max_results,
                 memory_type=memory_type,
                 peer_key=peer_key,
+                agent_id=agent_id,
             )
         elif mode in {"recent", "important"}:
             base_query = self._scan(self._memories)
@@ -459,7 +541,11 @@ class MemoryGraphStore:
             where_parts = ["forgotten = 0"]
             if memory_type:
                 where_parts.append(f"memory_type = '{_quote(memory_type)}'")
-            if peer_key is not None:
+            if agent_id is not None:
+                where_parts.append(
+                    f"(agent_id = '{_quote(agent_id)}' OR visibility = 'global')"
+                )
+            elif peer_key is not None:
                 where_parts.append(f"peer_key = '{_quote(peer_key)}'")
             rows = await base_query.where(" AND ".join(where_parts)).limit(limit).to_list()
             if mode == "recent":
@@ -477,7 +563,12 @@ class MemoryGraphStore:
 
         if graph_depth > 0:
             seed_ids = [row["id"] for row in results[:5] if row.get("id")]
-            graph_results = await self._expand_graph(seed_ids, depth=graph_depth, peer_key=peer_key)
+            graph_results = await self._expand_graph(
+                seed_ids,
+                depth=graph_depth,
+                peer_key=peer_key,
+                agent_id=agent_id,
+            )
             for row in graph_results:
                 row_id = row.get("id")
                 if row_id and row_id not in deduped:
@@ -494,6 +585,8 @@ class MemoryGraphStore:
         relation_type: str = "related_to",
         weight: float = 1.0,
         provenance: str | None = None,
+        agent_id: str | None = None,
+        visibility: str = "private",
     ) -> str:
         await self._ensure_initialized()
 
@@ -505,6 +598,8 @@ class MemoryGraphStore:
             relation_type=relation_type,
             weight=max(0.0, min(1.0, weight)),
             provenance=provenance,
+            agent_id=agent_id,
+            visibility=self._normalize_visibility(visibility),
             created_at_ms=int(time.time() * 1000),
         )
         await self._associations.add([edge.model_dump()])
@@ -517,6 +612,7 @@ class MemoryGraphStore:
         relation_types: list[str] | None = None,
         max_nodes: int = 50,
         peer_key: str | None = None,
+        agent_id: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         await self._ensure_initialized()
 
@@ -541,7 +637,10 @@ class MemoryGraphStore:
                 visited.add(mid)
 
                 mem = await self.get(mid)
-                if peer_key is not None and mem and mem.get("peer_key") != peer_key:
+                if agent_id is not None:
+                    if not self._memory_visible_to_agent(mem, agent_id):
+                        mem = None
+                elif peer_key is not None and mem and mem.get("peer_key") != peer_key:
                     mem = None
                 if mem and mid not in node_map:
                     node_map[mid] = mem
@@ -561,7 +660,19 @@ class MemoryGraphStore:
                 for edge in out_edges + in_edges:
                     sid = edge.get("source_id")
                     tid = edge.get("target_id")
-                    if peer_key is not None:
+                    if agent_id is not None:
+                        if not self._edge_visible_to_agent(edge, agent_id):
+                            continue
+                        if sid is None or tid is None:
+                            continue
+                        sid_mem = mem if sid == mid else await self.get(sid)
+                        tid_mem = mem if tid == mid else await self.get(tid)
+                        if (
+                            not self._memory_visible_to_agent(sid_mem, agent_id)
+                            or not self._memory_visible_to_agent(tid_mem, agent_id)
+                        ):
+                            continue
+                    elif peer_key is not None:
                         if sid is None or tid is None:
                             continue
                         sid_mem = mem if sid == mid else await self.get(sid)
@@ -576,7 +687,10 @@ class MemoryGraphStore:
 
                     edge_id = edge.get("id")
                     if edge_id and edge_id not in edge_map:
-                        edge_map[edge_id] = edge
+                        edge_map[edge_id] = {
+                            **edge,
+                            "visibility": self._normalize_visibility(edge.get("visibility")),
+                        }
 
                     if sid and sid not in visited:
                         next_queue.append(sid)
@@ -595,10 +709,17 @@ class MemoryGraphStore:
         seed_ids: list[str],
         depth: int = 1,
         peer_key: str | None = None,
+        agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         rows: dict[str, dict[str, Any]] = {}
         for sid in seed_ids:
-            neighbors = await self.get_neighbors(sid, depth=depth, max_nodes=10, peer_key=peer_key)
+            neighbors = await self.get_neighbors(
+                sid,
+                depth=depth,
+                max_nodes=10,
+                peer_key=peer_key,
+                agent_id=agent_id,
+            )
             for row in neighbors["nodes"]:
                 row_id = row.get("id")
                 if row_id and row_id not in rows:

@@ -23,9 +23,10 @@ async def test_callable_embedding_wiring():
 
 @pytest.mark.asyncio
 async def test_litellm_embedding(monkeypatch):
-    async def fake_aembedding(model, input, dimensions):
+    async def fake_aembedding(model, input, dimensions, encoding_format, **kwargs):
         assert model == "text-embedding-3-small"
         assert dimensions == 512
+        assert encoding_format == "float"
         return types.SimpleNamespace(
             data=[{"embedding": [0.1] * 512} for _ in input],
         )

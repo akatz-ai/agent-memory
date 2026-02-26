@@ -39,6 +39,8 @@ class MemoryIngestionAgent:
         file_path: Path,
         source: str = "ingestion",
         peer_key: str | None = None,
+        agent_id: str | None = None,
+        visibility: str = "private",
     ) -> dict[str, int]:
         content = file_path.read_text(encoding="utf-8")
         chunks = self._chunk_markdown(content)
@@ -66,7 +68,11 @@ class MemoryIngestionAgent:
                 extraction_run_id=extraction_run_id,
             )
             for mem in extracted:
-                action = await self._deduplicate(mem, peer_key=peer_key)
+                action = await self._deduplicate(
+                    mem,
+                    peer_key=peer_key,
+                    agent_id=agent_id,
+                )
                 if action == "skip":
                     continue
 
@@ -93,12 +99,18 @@ class MemoryIngestionAgent:
                     source_turn_ids=self._normalize_strings(mem.get("source_turn_ids")),
                     extraction_run_id=self._coerce_optional_str(mem.get("extraction_run_id")),
                     peer_key=peer_key,
+                    agent_id=agent_id,
+                    visibility=visibility,
                     entities=mem.get("entities", []),
                 )
                 all_ids.append(memory_id)
                 total_added += 1
 
-        total_edges = await self._link_by_entities(all_ids)
+        total_edges = await self._link_by_entities(
+            all_ids,
+            agent_id=agent_id,
+            visibility=visibility,
+        )
         return {
             "chunks_processed": len(chunks),
             "memories_added": total_added,
@@ -111,6 +123,8 @@ class MemoryIngestionAgent:
         glob_pattern: str = "*.md",
         source: str = "ingestion",
         peer_key: str | None = None,
+        agent_id: str | None = None,
+        visibility: str = "private",
     ) -> dict[str, int]:
         totals = {
             "files_processed": 0,
@@ -124,6 +138,8 @@ class MemoryIngestionAgent:
                 file_path=file_path,
                 source=source,
                 peer_key=peer_key,
+                agent_id=agent_id,
+                visibility=visibility,
             )
             totals["files_processed"] += 1
             totals["chunks_processed"] += result["chunks_processed"]
@@ -195,7 +211,12 @@ class MemoryIngestionAgent:
 
         return chunks
 
-    async def _deduplicate(self, candidate: dict[str, Any], peer_key: str | None = None) -> str:
+    async def _deduplicate(
+        self,
+        candidate: dict[str, Any],
+        peer_key: str | None = None,
+        agent_id: str | None = None,
+    ) -> str:
         if self.dedup_threshold < 0:
             return "new"
 
@@ -203,7 +224,12 @@ class MemoryIngestionAgent:
         if not content:
             return "skip"
 
-        results = await self.store.vector_search(content, max_results=3, peer_key=peer_key)
+        results = await self.store.vector_search(
+            content,
+            max_results=3,
+            peer_key=peer_key,
+            agent_id=agent_id,
+        )
         if not results:
             return "new"
 
@@ -221,7 +247,12 @@ class MemoryIngestionAgent:
             return f"update:{top_id}"
         return "new"
 
-    async def _link_by_entities(self, memory_ids: list[str]) -> int:
+    async def _link_by_entities(
+        self,
+        memory_ids: list[str],
+        agent_id: str | None = None,
+        visibility: str = "private",
+    ) -> int:
         mems: list[dict[str, Any]] = []
         for memory_id in memory_ids:
             mem = await self.store.get(memory_id)
@@ -252,6 +283,8 @@ class MemoryIngestionAgent:
                     relation_type="related_to",
                     weight=min(1.0, len(shared) * 0.3),
                     provenance="entity_overlap",
+                    agent_id=agent_id,
+                    visibility=visibility,
                 )
                 edges += 1
 
