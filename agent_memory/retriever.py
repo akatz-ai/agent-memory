@@ -176,19 +176,24 @@ class PreTurnRetriever:
 
         ranked = sorted(results, key=_score, reverse=True)
 
+        budget = max(int(budget_words if budget_words is not None else self.max_context_words), 1)
+
+        # Build one line per memory item, newline-separated so the context
+        # builder can process each item independently.
         lines: list[str] = []
+        total_words = 0
         for row in ranked[: self.max_context_items]:
             memory_type = row.get("memory_type", "fact")
             content = " ".join(str(row.get("content", "")).split())
             if not content:
                 continue
-            if len(content) > 420:
-                content = content[:419] + "…"
-            lines.append(f"[{memory_type}] {content}")
+            if len(content) > 600:
+                content = content[:597] + "…"
+            line = f"[{memory_type}] {content}"
+            line_words = len(line.split())
+            if total_words + line_words > budget and lines:
+                break
+            lines.append(line)
+            total_words += line_words
 
-        trimmed = " | ".join(lines)
-        words = trimmed.split()
-        budget = max(int(budget_words if budget_words is not None else self.max_context_words), 1)
-        if len(words) <= budget:
-            return trimmed
-        return " ".join(words[:budget])
+        return "\n".join(lines)
