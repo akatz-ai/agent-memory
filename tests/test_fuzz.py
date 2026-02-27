@@ -932,13 +932,50 @@ class TestParseCoerceHelpers:
 
     def test_parse_json_array_edge_cases(self):
         cons = MemoryConsolidator.__new__(MemoryConsolidator)
-        assert cons._parse_json_array("") == []
-        assert cons._parse_json_array("null") == []
-        assert cons._parse_json_array("{}") == []  # object, not array
-        assert cons._parse_json_array("42") == []
-        assert cons._parse_json_array('"string"') == []
-        assert cons._parse_json_array("[1, 2, 3]") == [1, 2, 3]
-        assert cons._parse_json_array('text before [1] text after') == [1]
-        assert cons._parse_json_array('```json\n[1, 2]\n```') == [1, 2]
-        assert cons._parse_json_array('[invalid json') == []
-        assert cons._parse_json_array(']["backwards"[') == []
+        parsed = cons._parse_json_array("")
+        assert parsed["ok"] is False
+        assert parsed["items"] == []
+        assert isinstance(parsed["error"], str) and "json decode error" in parsed["error"]
+        assert cons._parse_json_array("null") == {
+            "ok": False,
+            "items": [],
+            "error": "response was valid JSON but not an array",
+        }
+        assert cons._parse_json_array("{}") == {
+            "ok": False,
+            "items": [],
+            "error": "response was valid JSON but not an array",
+        }
+        assert cons._parse_json_array("42") == {
+            "ok": False,
+            "items": [],
+            "error": "response was valid JSON but not an array",
+        }
+        assert cons._parse_json_array('"string"') == {
+            "ok": False,
+            "items": [],
+            "error": "response was valid JSON but not an array",
+        }
+        assert cons._parse_json_array("[1, 2, 3]") == {
+            "ok": True,
+            "items": [1, 2, 3],
+            "error": None,
+        }
+        assert cons._parse_json_array('text before [1] text after') == {
+            "ok": True,
+            "items": [1],
+            "error": None,
+        }
+        assert cons._parse_json_array('```json\n[1, 2]\n```') == {
+            "ok": True,
+            "items": [1, 2],
+            "error": None,
+        }
+        parsed = cons._parse_json_array('[invalid json')
+        assert parsed["ok"] is False
+        assert parsed["items"] == []
+        assert isinstance(parsed["error"], str) and "json decode error" in parsed["error"]
+        parsed = cons._parse_json_array(']["backwards"[')
+        assert parsed["ok"] is False
+        assert parsed["items"] == []
+        assert isinstance(parsed["error"], str) and "json decode error" in parsed["error"]

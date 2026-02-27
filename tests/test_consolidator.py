@@ -83,4 +83,5 @@ async def test_transcript_format_and_json_failure_handling(store):
     assert "[assistant]: hi there" in transcript
 
     parsed = consolidator._parse_extraction_response("not valid json")
-    assert parsed == []
+    assert parsed["ok"] is False
+    assert parsed["items"] == []

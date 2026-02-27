@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import Any
+from typing import Any, TypedDict
 
 from agent_memory.content import content_to_text
 from agent_memory.prompts import EXTRACTION_PROMPT
@@ -28,7 +28,7 @@ class MemoryConsolidator:
         self,
         messages: list[dict[str, Any]],
         peer_key: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> "ExtractionResult":
         source_message_ids, source_turn_ids = self._collect_provenance(messages)
         extraction_run_id = str(uuid.uuid4())
         transcript = self._format_transcript(messages)
@@ -56,9 +56,11 @@ class MemoryConsolidator:
         agent_id: str | None = None,
         visibility: str = "private",
     ) -> dict[str, int]:
-        extracted = await self.extract_from_messages(messages=messages, peer_key=peer_key)
+        extraction = await self.extract_from_messages(messages=messages, peer_key=peer_key)
+        if not extraction["ok"]:
+            return {"added": 0, "updated": 0, "edges_created": 0}
         return await self.index_extracted(
-            extracted=extracted,
+            extracted=extraction["items"],
             peer_key=peer_key,
             source_session=source_session,
             agent_id=agent_id,
@@ -210,13 +212,15 @@ class MemoryConsolidator:
         source_message_ids: list[str] | None = None,
         source_turn_ids: list[str] | None = None,
         extraction_run_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> "ExtractionResult":
         parsed = self._parse_json_array(response)
+        if not parsed["ok"]:
+            return {"ok": False, "items": [], "error": parsed["error"]}
         resolved_message_ids = list(source_message_ids or [])
         resolved_turn_ids = list(source_turn_ids or [])
         resolved_run_id = extraction_run_id or str(uuid.uuid4())
         output: list[dict[str, Any]] = []
-        for item in parsed:
+        for item in parsed["items"]:
             if not isinstance(item, dict):
                 continue
             content = str(item.get("content", "")).strip()
@@ -237,7 +241,7 @@ class MemoryConsolidator:
                     "extraction_run_id": resolved_run_id,
                 }
             )
-        return output
+        return {"ok": True, "items": output, "error": None}
 
     def _collect_provenance(self, messages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         source_message_ids: list[str] = []
@@ -265,7 +269,7 @@ class MemoryConsolidator:
 
         return source_message_ids, source_turn_ids
 
-    def _parse_json_array(self, raw: str) -> list[Any]:
+    def _parse_json_array(self, raw: str) -> "JsonArrayParseResult":
         candidate = raw.strip()
 
         fenced = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", candidate, flags=re.DOTALL)
@@ -279,9 +283,11 @@ class MemoryConsolidator:
 
         try:
             parsed = json.loads(candidate)
-            return parsed if isinstance(parsed, list) else []
-        except json.JSONDecodeError:
-            return []
+            if isinstance(parsed, list):
+                return {"ok": True, "items": parsed, "error": None}
+            return {"ok": False, "items": [], "error": "response was valid JSON but not an array"}
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "items": [], "error": f"json decode error: {exc}"}
 
     def _normalize_entities(self, entities: Any) -> list[str]:
         if not isinstance(entities, list):
@@ -337,3 +343,15 @@ class MemoryConsolidator:
             return None
         text = str(value).strip()
         return text or None
+
+
+class JsonArrayParseResult(TypedDict):
+    ok: bool
+    items: list[Any]
+    error: str | None
+
+
+class ExtractionResult(TypedDict):
+    ok: bool
+    items: list[dict[str, Any]]
+    error: str | None
