@@ -5,6 +5,8 @@ import re
 import uuid
 from typing import Any, TypedDict
 
+from loguru import logger
+
 from agent_memory.content import content_to_text
 from agent_memory.prompts import EXTRACTION_PROMPT
 from agent_memory.protocols import LLMProvider
@@ -32,6 +34,14 @@ class MemoryConsolidator:
         source_message_ids, source_turn_ids = self._collect_provenance(messages)
         extraction_run_id = str(uuid.uuid4())
         transcript = self._format_transcript(messages)
+        logger.debug(
+            "Extraction: {} messages, transcript={} chars (~{} tokens), model={}, peer={}",
+            len(messages),
+            len(transcript),
+            len(transcript) // 4,
+            self.model,
+            peer_key,
+        )
         response = await self.llm.complete(
             messages=[
                 {"role": "system", "content": EXTRACTION_PROMPT},
@@ -41,12 +51,33 @@ class MemoryConsolidator:
             temperature=0.0,
             max_tokens=2000,
         )
-        return self._parse_extraction_response(
+        logger.debug(
+            "Extraction LLM response ({} chars): {}",
+            len(response),
+            response[:500] if response else "(empty)",
+        )
+        result = self._parse_extraction_response(
             response,
             source_message_ids=source_message_ids,
             source_turn_ids=source_turn_ids,
             extraction_run_id=extraction_run_id,
         )
+        # Attach debug telemetry for compaction dashboard visibility
+        result["_raw_response"] = response
+        result["_transcript_chars"] = len(transcript)
+        if result["ok"]:
+            logger.info(
+                "Extraction succeeded: {} items extracted from {} messages",
+                len(result["items"]),
+                len(messages),
+            )
+        else:
+            logger.warning(
+                "Extraction failed: {} | raw response (first 300 chars): {}",
+                result.get("error", "unknown"),
+                repr(response[:300]) if response else "(empty)",
+            )
+        return result
 
     async def consolidate_session(
         self,
@@ -287,6 +318,14 @@ class MemoryConsolidator:
                 return {"ok": True, "items": parsed, "error": None}
             return {"ok": False, "items": [], "error": "response was valid JSON but not an array"}
         except json.JSONDecodeError as exc:
+            logger.warning(
+                "JSON array parse failed: {} | candidate ({} chars): {} | raw ({} chars): {}",
+                exc,
+                len(candidate),
+                repr(candidate[:200]),
+                len(raw),
+                repr(raw[:200]),
+            )
             return {"ok": False, "items": [], "error": f"json decode error: {exc}"}
 
     def _normalize_entities(self, entities: Any) -> list[str]:
