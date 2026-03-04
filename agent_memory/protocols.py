@@ -33,3 +33,16 @@ class LLMProvider(Protocol):
         max_tokens: int = 500,
     ) -> str:
         """Send messages to an LLM and return response text."""
+
+
+@runtime_checkable
+class TokenCountingLLM(Protocol):
+    """Optional protocol for LLMs that support token counting."""
+
+    async def count_tokens(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        system: str | None = None,
+    ) -> int | None:
+        """Count input tokens for a set of messages. Returns None on failure."""

@@ -14,17 +14,24 @@ from agent_memory.store import MemoryGraphStore
 
 
 class MemoryConsolidator:
+    _JSON_ONLY_RETRY_PROMPT = (
+        "Your previous response was invalid. Return ONLY a raw JSON array of memory objects. "
+        "No prose. No markdown fences. No transcript echo. If nothing is worth extracting, return []."
+    )
+
     def __init__(
         self,
         store: MemoryGraphStore,
         llm: LLMProvider,
         model: str,
         dedup_threshold: float = 0.3,
+        extraction_max_tokens: int = 4096,
     ):
         self.store = store
         self.llm = llm
         self.model = model
         self.dedup_threshold = dedup_threshold
+        self.extraction_max_tokens = max(256, int(extraction_max_tokens))
 
     async def extract_from_messages(
         self,
@@ -33,7 +40,9 @@ class MemoryConsolidator:
     ) -> "ExtractionResult":
         source_message_ids, source_turn_ids = self._collect_provenance(messages)
         extraction_run_id = str(uuid.uuid4())
-        transcript = self._format_transcript(messages)
+        extraction_messages = self.build_extraction_messages(messages)
+        transcript = str(extraction_messages[-1].get("content", "")) if extraction_messages else ""
+        max_tokens = self.get_extraction_max_tokens(messages)
         logger.debug(
             "Extraction: {} messages, transcript={} chars (~{} tokens), model={}, peer={}",
             len(messages),
@@ -43,13 +52,10 @@ class MemoryConsolidator:
             peer_key,
         )
         response = await self.llm.complete(
-            messages=[
-                {"role": "system", "content": EXTRACTION_PROMPT},
-                {"role": "user", "content": transcript},
-            ],
+            messages=extraction_messages,
             model=self.model,
             temperature=0.0,
-            max_tokens=2000,
+            max_tokens=max_tokens,
         )
         logger.debug(
             "Extraction LLM response ({} chars): {}",
@@ -62,6 +68,38 @@ class MemoryConsolidator:
             source_turn_ids=source_turn_ids,
             extraction_run_id=extraction_run_id,
         )
+        if not result["ok"]:
+            logger.warning(
+                "Extraction parse failed, retrying once with strict JSON-only follow-up: {}",
+                result.get("error"),
+            )
+            retry_messages = [
+                *extraction_messages,
+                {"role": "assistant", "content": response},
+                {"role": "user", "content": self._JSON_ONLY_RETRY_PROMPT},
+            ]
+            retry_response = await self.llm.complete(
+                messages=retry_messages,
+                model=self.model,
+                temperature=0.0,
+                max_tokens=max_tokens,
+            )
+            retry_result = self._parse_extraction_response(
+                retry_response,
+                source_message_ids=source_message_ids,
+                source_turn_ids=source_turn_ids,
+                extraction_run_id=extraction_run_id,
+            )
+            if retry_result["ok"]:
+                logger.info("Extraction retry succeeded for {} messages", len(messages))
+            else:
+                logger.warning(
+                    "Extraction retry failed: {}",
+                    retry_result.get("error"),
+                )
+            result = retry_result
+            response = retry_response
+
         # Attach debug telemetry for compaction dashboard visibility
         result["_raw_response"] = response
         result["_transcript_chars"] = len(transcript)
@@ -78,6 +116,30 @@ class MemoryConsolidator:
                 repr(response[:300]) if response else "(empty)",
             )
         return result
+
+    def build_extraction_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Build extraction prompt messages for transcript processing."""
+        transcript = self.format_transcript(messages)
+        return [
+            {"role": "system", "content": EXTRACTION_PROMPT},
+            {"role": "user", "content": transcript},
+        ]
+
+    def format_transcript(self, messages: list[dict[str, Any]]) -> str:
+        """Format chat messages into a plain text transcript."""
+        lines = []
+        for msg in messages:
+            role = msg.get("role", "unknown")
+            content = content_to_text(msg.get("content", ""))
+            lines.append(f"[{role}]: {content}")
+        return "\n".join(lines)
+
+    def get_extraction_max_tokens(self, messages: list[dict[str, Any]] | None = None) -> int:
+        """Resolve extraction output budget, scaled by message count and capped."""
+        message_count = len(messages or [])
+        scaled = 768 + (message_count * 48)
+        minimum = min(self.extraction_max_tokens, 512)
+        return max(minimum, min(self.extraction_max_tokens, scaled))
 
     async def consolidate_session(
         self,
@@ -229,12 +291,8 @@ class MemoryConsolidator:
         return edges
 
     def _format_transcript(self, messages: list[dict[str, Any]]) -> str:
-        lines = []
-        for msg in messages:
-            role = msg.get("role", "unknown")
-            content = content_to_text(msg.get("content", ""))
-            lines.append(f"[{role}]: {content}")
-        return "\n".join(lines)
+        """Backwards-compatible alias for format_transcript()."""
+        return self.format_transcript(messages)
 
     def _parse_extraction_response(
         self,
@@ -301,32 +359,66 @@ class MemoryConsolidator:
         return source_message_ids, source_turn_ids
 
     def _parse_json_array(self, raw: str) -> "JsonArrayParseResult":
-        candidate = raw.strip()
+        raw_text = (raw or "").strip()
+        if not raw_text:
+            return {"ok": False, "items": [], "error": "empty response"}
 
-        fenced = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", candidate, flags=re.DOTALL)
-        if fenced:
-            candidate = fenced.group(1)
+        decoder = json.JSONDecoder()
+        candidates: list[str] = [raw_text]
+        fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", raw_text, flags=re.IGNORECASE)
+        candidates.extend(block.strip() for block in fenced_blocks if block.strip())
 
-        start = candidate.find("[")
-        end = candidate.rfind("]")
-        if start >= 0 and end > start:
-            candidate = candidate[start : end + 1]
+        errors: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
 
+            direct = self._decode_json_array(candidate)
+            if direct is not None:
+                return {"ok": True, "items": direct, "error": None}
+
+            scanned = self._scan_for_json_array(candidate, decoder)
+            if scanned is not None:
+                return {"ok": True, "items": scanned, "error": None}
+            errors.append(f"no array found in candidate({len(candidate)} chars)")
+
+        logger.warning(
+            "JSON array parse failed | raw ({} chars): {} | errors: {}",
+            len(raw_text),
+            repr(raw_text[:200]),
+            "; ".join(errors) if errors else "none",
+        )
+        return {"ok": False, "items": [], "error": "could not decode JSON array from response"}
+
+    def _decode_json_array(self, text: str) -> list[Any] | None:
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, list):
-                return {"ok": True, "items": parsed, "error": None}
-            return {"ok": False, "items": [], "error": "response was valid JSON but not an array"}
-        except json.JSONDecodeError as exc:
-            logger.warning(
-                "JSON array parse failed: {} | candidate ({} chars): {} | raw ({} chars): {}",
-                exc,
-                len(candidate),
-                repr(candidate[:200]),
-                len(raw),
-                repr(raw[:200]),
-            )
-            return {"ok": False, "items": [], "error": f"json decode error: {exc}"}
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if not self._is_valid_extraction_array(parsed):
+            return None
+        return parsed
+
+    def _scan_for_json_array(self, text: str, decoder: json.JSONDecoder) -> list[Any] | None:
+        for idx, char in enumerate(text):
+            if char != "[":
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(text[idx:])
+            except json.JSONDecodeError:
+                continue
+            if self._is_valid_extraction_array(parsed):
+                return parsed
+        return None
+
+    def _is_valid_extraction_array(self, value: Any) -> bool:
+        if not isinstance(value, list):
+            return False
+        if not value:
+            return True
+        return all(isinstance(item, dict) for item in value)
 
     def _normalize_entities(self, entities: Any) -> list[str]:
         if not isinstance(entities, list):

@@ -15,7 +15,12 @@ Rules:
 - Preferences and decisions are high-value (0.7+).
 - Events with dates/deadlines are high-value (0.8+).
 
-Output as a JSON array. If nothing worth extracting, return []."""
+Output requirements (strict):
+- Return ONLY a raw JSON array.
+- No prose, no explanation, no markdown code fences, no backticks.
+- Do not echo or quote the conversation transcript.
+- If nothing worth extracting, return [].
+"""
 
 COMPRESSION_PROMPT = """Given these memories and the user's message, write a 20-30 word context summary that would help an AI assistant respond accurately. Include only directly relevant facts. Be concise and factual.
 

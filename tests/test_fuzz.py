@@ -932,50 +932,56 @@ class TestParseCoerceHelpers:
 
     def test_parse_json_array_edge_cases(self):
         cons = MemoryConsolidator.__new__(MemoryConsolidator)
+
+        # Empty input
         parsed = cons._parse_json_array("")
         assert parsed["ok"] is False
         assert parsed["items"] == []
-        assert isinstance(parsed["error"], str) and "json decode error" in parsed["error"]
-        assert cons._parse_json_array("null") == {
-            "ok": False,
-            "items": [],
-            "error": "response was valid JSON but not an array",
-        }
-        assert cons._parse_json_array("{}") == {
-            "ok": False,
-            "items": [],
-            "error": "response was valid JSON but not an array",
-        }
-        assert cons._parse_json_array("42") == {
-            "ok": False,
-            "items": [],
-            "error": "response was valid JSON but not an array",
-        }
-        assert cons._parse_json_array('"string"') == {
-            "ok": False,
-            "items": [],
-            "error": "response was valid JSON but not an array",
-        }
-        assert cons._parse_json_array("[1, 2, 3]") == {
-            "ok": True,
-            "items": [1, 2, 3],
-            "error": None,
-        }
-        assert cons._parse_json_array('text before [1] text after') == {
-            "ok": True,
-            "items": [1],
-            "error": None,
-        }
-        assert cons._parse_json_array('```json\n[1, 2]\n```') == {
-            "ok": True,
-            "items": [1, 2],
-            "error": None,
-        }
+        assert isinstance(parsed["error"], str)
+
+        # Non-array JSON types — rejected (scanner requires list-of-dicts)
+        for invalid in ["null", "{}", "42", '"string"']:
+            parsed = cons._parse_json_array(invalid)
+            assert parsed["ok"] is False, f"Expected failure for {invalid!r}"
+            assert parsed["items"] == []
+            assert isinstance(parsed["error"], str)
+
+        # Non-dict arrays — rejected by extraction validator (not useful extraction data)
+        for non_dict_array in ["[1, 2, 3]", "[1]"]:
+            parsed = cons._parse_json_array(non_dict_array)
+            assert parsed["ok"] is False, f"Expected failure for {non_dict_array!r}"
+
+        # Valid extraction arrays
+        assert cons._parse_json_array("[]") == {"ok": True, "items": [], "error": None}
+        result = cons._parse_json_array('[{"content": "test"}]')
+        assert result["ok"] is True
+        assert len(result["items"]) == 1
+
+        # Extraction array embedded in prose
+        result = cons._parse_json_array('Here is the result:\n[{"content": "test"}]')
+        assert result["ok"] is True
+        assert len(result["items"]) == 1
+
+        # Fenced code block
+        result = cons._parse_json_array('```json\n[{"content": "test"}]\n```')
+        assert result["ok"] is True
+        assert len(result["items"]) == 1
+
+        # Key fix: [tool] tags in echoed transcript don't fool the parser
+        result = cons._parse_json_array(
+            '[tool]: Restarted.\n[assistant]: Done.\n[{"content": "real data"}]'
+        )
+        assert result["ok"] is True
+        assert len(result["items"]) == 1
+        assert result["items"][0]["content"] == "real data"
+
+        # Malformed JSON
         parsed = cons._parse_json_array('[invalid json')
         assert parsed["ok"] is False
         assert parsed["items"] == []
-        assert isinstance(parsed["error"], str) and "json decode error" in parsed["error"]
+        assert isinstance(parsed["error"], str)
+
         parsed = cons._parse_json_array(']["backwards"[')
         assert parsed["ok"] is False
         assert parsed["items"] == []
-        assert isinstance(parsed["error"], str) and "json decode error" in parsed["error"]
+        assert isinstance(parsed["error"], str)
