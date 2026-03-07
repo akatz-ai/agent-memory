@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from typing import Any, TypedDict
 
 from loguru import logger
 
-from agent_memory.content import content_to_text
 from agent_memory.prompts import EXTRACTION_PROMPT
 from agent_memory.protocols import LLMProvider
 from agent_memory.store import MemoryGraphStore
@@ -18,6 +18,7 @@ class MemoryConsolidator:
         "Your previous response was invalid. Return ONLY a raw JSON array of memory objects. "
         "No prose. No markdown fences. No transcript echo. If nothing is worth extracting, return []."
     )
+    _MAX_EXTRACTED_ITEMS = 25
 
     def __init__(
         self,
@@ -37,10 +38,16 @@ class MemoryConsolidator:
         self,
         messages: list[dict[str, Any]],
         peer_key: str | None = None,
+        context_messages: list[dict[str, Any]] | None = None,
+        existing_memories: list[dict[str, Any]] | None = None,
     ) -> "ExtractionResult":
         source_message_ids, source_turn_ids = self._collect_provenance(messages)
         extraction_run_id = str(uuid.uuid4())
-        extraction_messages = self.build_extraction_messages(messages)
+        extraction_messages = self.build_extraction_messages(
+            messages,
+            context_messages=context_messages,
+            existing_memories=existing_memories,
+        )
         transcript = str(extraction_messages[-1].get("content", "")) if extraction_messages else ""
         max_tokens = self.get_extraction_max_tokens(messages)
         logger.debug(
@@ -51,10 +58,8 @@ class MemoryConsolidator:
             self.model,
             peer_key,
         )
-        response = await self.llm.complete(
+        response, usage, finish_reason, duration_ms = await self._complete_extraction(
             messages=extraction_messages,
-            model=self.model,
-            temperature=0.0,
             max_tokens=max_tokens,
         )
         logger.debug(
@@ -68,6 +73,16 @@ class MemoryConsolidator:
             source_turn_ids=source_turn_ids,
             extraction_run_id=extraction_run_id,
         )
+        self._attach_extraction_telemetry(
+            result,
+            raw_response=response,
+            transcript_chars=len(transcript),
+            usage=usage,
+            duration_ms=duration_ms,
+            retry_needed=False,
+            retry_usage=None,
+            finish_reason=finish_reason,
+        )
         if not result["ok"]:
             logger.warning(
                 "Extraction parse failed, retrying once with strict JSON-only follow-up: {}",
@@ -78,10 +93,8 @@ class MemoryConsolidator:
                 {"role": "assistant", "content": response},
                 {"role": "user", "content": self._JSON_ONLY_RETRY_PROMPT},
             ]
-            retry_response = await self.llm.complete(
+            retry_response, retry_usage, retry_finish_reason, _retry_duration_ms = await self._complete_extraction(
                 messages=retry_messages,
-                model=self.model,
-                temperature=0.0,
                 max_tokens=max_tokens,
             )
             retry_result = self._parse_extraction_response(
@@ -89,6 +102,16 @@ class MemoryConsolidator:
                 source_message_ids=source_message_ids,
                 source_turn_ids=source_turn_ids,
                 extraction_run_id=extraction_run_id,
+            )
+            self._attach_extraction_telemetry(
+                retry_result,
+                raw_response=retry_response,
+                transcript_chars=len(transcript),
+                usage=usage,
+                duration_ms=duration_ms,
+                retry_needed=True,
+                retry_usage=retry_usage,
+                finish_reason=retry_finish_reason,
             )
             if retry_result["ok"]:
                 logger.info("Extraction retry succeeded for {} messages", len(messages))
@@ -100,9 +123,6 @@ class MemoryConsolidator:
             result = retry_result
             response = retry_response
 
-        # Attach debug telemetry for compaction dashboard visibility
-        result["_raw_response"] = response
-        result["_transcript_chars"] = len(transcript)
         if result["ok"]:
             logger.info(
                 "Extraction succeeded: {} items extracted from {} messages",
@@ -117,22 +137,142 @@ class MemoryConsolidator:
             )
         return result
 
-    def build_extraction_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    async def _complete_extraction(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> tuple[str, dict[str, int] | None, str, int]:
+        complete_with_usage = getattr(self.llm, "complete_with_usage", None)
+        started = time.monotonic()
+        if callable(complete_with_usage):
+            completion = await complete_with_usage(
+                messages=messages,
+                model=self.model,
+                temperature=0.0,
+                max_tokens=max_tokens,
+            )
+            duration_ms = int((time.monotonic() - started) * 1000)
+            return (
+                str(getattr(completion, "content", "") or ""),
+                self._normalize_usage(getattr(completion, "usage", None)),
+                str(getattr(completion, "finish_reason", "") or "unknown"),
+                duration_ms,
+            )
+
+        response = await self.llm.complete(
+            messages=messages,
+            model=self.model,
+            temperature=0.0,
+            max_tokens=max_tokens,
+        )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        return str(response or ""), None, "unknown", duration_ms
+
+    def _attach_extraction_telemetry(
+        self,
+        result: "ExtractionResult",
+        *,
+        raw_response: str,
+        transcript_chars: int,
+        usage: dict[str, int] | None,
+        duration_ms: int,
+        retry_needed: bool,
+        retry_usage: dict[str, int] | None,
+        finish_reason: str,
+    ) -> None:
+        result["_raw_response"] = raw_response
+        result["_transcript_chars"] = transcript_chars
+        result["_llm_usage"] = usage
+        result["_llm_duration_ms"] = duration_ms
+        result["_retry_needed"] = retry_needed
+        result["_retry_llm_usage"] = retry_usage
+        result["_finish_reason"] = finish_reason or "unknown"
+        result.setdefault("_items_before_cap", 0)
+
+    @staticmethod
+    def _normalize_usage(usage: Any) -> dict[str, int] | None:
+        if not isinstance(usage, dict):
+            return None
+        normalized: dict[str, int] = {}
+        for key, value in usage.items():
+            try:
+                normalized[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        return normalized or None
+
+    def build_extraction_messages(
+        self,
+        messages: list[dict[str, Any]],
+        context_messages: list[dict[str, Any]] | None = None,
+        existing_memories: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Build extraction prompt messages for transcript processing."""
-        transcript = self.format_transcript(messages)
+        parts = ["<transcript>"]
+
+        if context_messages:
+            context_transcript = self.format_transcript(context_messages)
+            parts.append(f"<context_section>\n{context_transcript}\n</context_section>")
+
+        extraction_transcript = self.format_transcript(messages)
+        parts.append(f"<extraction_section>\n{extraction_transcript}\n</extraction_section>")
+        parts.append("</transcript>")
+
+        if existing_memories:
+            mem_lines = []
+            for i, mem in enumerate(existing_memories, 1):
+                content = str(mem.get("content", "")).strip()
+                mtype = str(mem.get("memory_type", "unknown")).strip() or "unknown"
+                importance = self._coerce_importance(mem.get("importance", 0.5))
+                mem_lines.append(f"  {i}. [{mtype}, importance={importance}] {content}")
+            parts.append(f"<existing_memories>\n" + "\n".join(mem_lines) + "\n</existing_memories>")
+        else:
+            parts.append("<existing_memories>None</existing_memories>")
+
+        parts.append("\nExtract memories from <extraction_section> only. Output JSON array:")
+
         return [
             {"role": "system", "content": EXTRACTION_PROMPT},
-            {"role": "user", "content": transcript},
+            {"role": "user", "content": "\n\n".join(parts)},
         ]
 
     def format_transcript(self, messages: list[dict[str, Any]]) -> str:
         """Format chat messages into a plain text transcript."""
         lines = []
         for msg in messages:
-            role = msg.get("role", "unknown")
-            content = content_to_text(msg.get("content", ""))
-            lines.append(f"[{role}]: {content}")
-        return "\n".join(lines)
+            formatted = self.format_message_for_transcript(msg)
+            if formatted.strip():
+                lines.append(formatted)
+        return "\n\n".join(lines)
+
+    def format_message_for_transcript(self, msg: dict[str, Any]) -> str:
+        """Format a single message for the extraction transcript."""
+        role = str(msg.get("role", "unknown"))
+        content = msg.get("content", "")
+
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    text = item.get("text", "")
+                    if text:
+                        parts.append(str(text))
+            content = " ".join(parts)
+        elif not isinstance(content, str):
+            content = str(content or "")
+
+        if role == "tool":
+            return ""
+
+        if role == "assistant" and msg.get("tool_calls"):
+            if content and content.strip():
+                return f"[assistant]: {content}"
+            return ""
+
+        return f"[{role}]: {content}"
 
     def get_extraction_max_tokens(self, messages: list[dict[str, Any]] | None = None) -> int:
         """Resolve extraction output budget, scaled by message count and capped."""
@@ -147,7 +287,7 @@ class MemoryConsolidator:
         peer_key: str | None = None,
         source_session: str | None = None,
         agent_id: str | None = None,
-        visibility: str = "private",
+        visibility: str = "global",
     ) -> dict[str, int]:
         extraction = await self.extract_from_messages(messages=messages, peer_key=peer_key)
         if not extraction["ok"]:
@@ -166,7 +306,7 @@ class MemoryConsolidator:
         peer_key: str | None = None,
         source_session: str | None = None,
         agent_id: str | None = None,
-        visibility: str = "private",
+        visibility: str = "global",
         source: str = "consolidation",
     ) -> dict[str, int]:
         added = 0
@@ -177,6 +317,54 @@ class MemoryConsolidator:
             content = candidate.get("content", "").strip()
             if not content:
                 continue
+
+            action_name = self._coerce_action(candidate.get("action"))
+            candidate_visibility = self._resolve_visibility(
+                scope=candidate.get("scope"),
+                default_visibility=visibility,
+                agent_id=agent_id,
+            )
+
+            if action_name == "supersede":
+                superseded_id = await self._find_superseded_memory_id(
+                    candidate,
+                    peer_key=peer_key,
+                    agent_id=agent_id,
+                )
+                if superseded_id:
+                    await self.store.forget(superseded_id, reason="superseded")
+                    memory_id = await self.store.save(
+                        content=content,
+                        memory_type=candidate.get("memory_type", "fact"),
+                        importance=self._coerce_importance(candidate.get("importance", 0.5)),
+                        source=source,
+                        source_session=source_session,
+                        context_tag=self._coerce_context_tag(candidate.get("context_tag")),
+                        source_message_ids=self._normalize_strings(candidate.get("source_message_ids")),
+                        source_turn_ids=self._normalize_strings(candidate.get("source_turn_ids")),
+                        extraction_run_id=self._coerce_optional_str(candidate.get("extraction_run_id")),
+                        peer_key=peer_key,
+                        agent_id=agent_id,
+                        visibility=candidate_visibility,
+                        entities=self._normalize_entities(candidate.get("entities", [])),
+                        associations=[
+                            {
+                                "target_id": superseded_id,
+                                "relation_type": "supersedes",
+                                "weight": 1.0,
+                                "provenance": "memory_extraction",
+                            }
+                        ],
+                    )
+                    added += 1
+                    new_or_updated_ids.append(memory_id)
+                    continue
+
+                logger.warning(
+                    "Supersede extraction could not resolve target memory; falling back to add | peer={} content={}",
+                    peer_key,
+                    content[:200],
+                )
 
             action = await self._deduplicate(candidate, peer_key=peer_key, agent_id=agent_id)
             if action == "skip":
@@ -209,7 +397,7 @@ class MemoryConsolidator:
                     extraction_run_id=self._coerce_optional_str(candidate.get("extraction_run_id")),
                     peer_key=peer_key,
                     agent_id=agent_id,
-                    visibility=visibility,
+                    visibility=candidate_visibility,
                     entities=self._normalize_entities(candidate.get("entities", [])),
                 )
                 added += 1
@@ -251,7 +439,7 @@ class MemoryConsolidator:
         self,
         memory_ids: list[str],
         agent_id: str | None = None,
-        visibility: str = "private",
+        visibility: str = "global",
     ) -> int:
         mems: list[dict[str, Any]] = []
         for memory_id in memory_ids:
@@ -302,35 +490,76 @@ class MemoryConsolidator:
         source_turn_ids: list[str] | None = None,
         extraction_run_id: str | None = None,
     ) -> "ExtractionResult":
-        parsed = self._parse_json_array(response)
+        cleaned_response = self._strip_markdown_fences(response)
+        parsed = self._parse_json_array(cleaned_response)
         if not parsed["ok"]:
-            return {"ok": False, "items": [], "error": parsed["error"]}
+            return {
+                "ok": False,
+                "items": [],
+                "error": parsed["error"],
+                "_raw_response": "",
+                "_transcript_chars": 0,
+                "_llm_usage": None,
+                "_llm_duration_ms": 0,
+                "_retry_needed": False,
+                "_retry_llm_usage": None,
+                "_finish_reason": "unknown",
+                "_items_before_cap": 0,
+            }
         resolved_message_ids = list(source_message_ids or [])
         resolved_turn_ids = list(source_turn_ids or [])
         resolved_run_id = extraction_run_id or str(uuid.uuid4())
         output: list[dict[str, Any]] = []
-        for item in parsed["items"]:
+        items_before_cap = len(parsed["items"])
+        parsed_items = parsed["items"]
+        if len(parsed_items) > self._MAX_EXTRACTED_ITEMS:
+            logger.warning(
+                "Extraction returned {} items; truncating to {}",
+                len(parsed_items),
+                self._MAX_EXTRACTED_ITEMS,
+            )
+            parsed_items = parsed_items[: self._MAX_EXTRACTED_ITEMS]
+        for item in parsed_items:
             if not isinstance(item, dict):
                 continue
             content = str(item.get("content", "")).strip()
             if not content:
                 continue
+            memory_type = self._coerce_memory_type(
+                item.get("type", item.get("memory_type", item.get("entry_type", "fact")))
+            )
             output.append(
                 {
                     "content": content,
-                    "entry_type": self._coerce_entry_type(item.get("entry_type", item.get("memory_type"))),
-                    "memory_type": self._coerce_memory_type(
-                        item.get("memory_type", item.get("entry_type", "fact"))
+                    "entry_type": self._coerce_entry_type(
+                        item.get("entry_type", item.get("type", item.get("memory_type")))
                     ),
+                    "memory_type": memory_type,
                     "importance": self._coerce_importance(item.get("importance", 0.5)),
                     "context_tag": self._coerce_context_tag(item.get("context_tag")),
                     "entities": self._normalize_entities(item.get("entities", [])),
+                    "action": self._coerce_action(item.get("action")),
+                    "scope": self._coerce_scope(item.get("scope")),
+                    "decay": self._coerce_decay(item.get("decay")),
+                    "supersedes_content": self._coerce_optional_str(item.get("supersedes_content")),
                     "source_message_ids": list(resolved_message_ids),
                     "source_turn_ids": list(resolved_turn_ids),
                     "extraction_run_id": resolved_run_id,
                 }
             )
-        return {"ok": True, "items": output, "error": None}
+        return {
+            "ok": True,
+            "items": output,
+            "error": None,
+            "_raw_response": "",
+            "_transcript_chars": 0,
+            "_llm_usage": None,
+            "_llm_duration_ms": 0,
+            "_retry_needed": False,
+            "_retry_llm_usage": None,
+            "_finish_reason": "unknown",
+            "_items_before_cap": items_before_cap,
+        }
 
     def _collect_provenance(self, messages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         source_message_ids: list[str] = []
@@ -449,11 +678,18 @@ class MemoryConsolidator:
 
     def _coerce_memory_type(self, value: Any) -> str:
         text = str(value or "fact").strip().lower()
-        return text or "fact"
+        if text in {"fact", "decision", "preference", "goal", "event", "procedure"}:
+            return text
+        mapped = {
+            "identity": "fact",
+            "observation": "event",
+            "todo": "goal",
+        }
+        return mapped.get(text, "fact")
 
     def _coerce_entry_type(self, value: Any) -> str:
         text = str(value or "").strip().lower()
-        if text in {"fact", "decision", "event", "goal"}:
+        if text in {"fact", "decision", "preference", "goal", "event", "procedure"}:
             return text
         mapped = {
             "preference": "fact",
@@ -462,6 +698,24 @@ class MemoryConsolidator:
             "todo": "goal",
         }
         return mapped.get(text, "fact")
+
+    def _coerce_action(self, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text in {"add", "supersede"}:
+            return text
+        return "add"
+
+    def _coerce_scope(self, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text in {"shared", "agent"}:
+            return text
+        return "shared"
+
+    def _coerce_decay(self, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text in {"sticky", "normal", "ephemeral"}:
+            return text
+        return "normal"
 
     def _coerce_context_tag(self, value: Any) -> str | None:
         if value is None:
@@ -475,6 +729,50 @@ class MemoryConsolidator:
         text = str(value).strip()
         return text or None
 
+    def _strip_markdown_fences(self, text: str) -> str:
+        candidate = (text or "").strip()
+        if not candidate.startswith("```"):
+            return candidate
+        lines = candidate.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+        return "\n".join(lines[1:]).strip()
+
+    def _resolve_visibility(
+        self,
+        *,
+        scope: Any,
+        default_visibility: str,
+        agent_id: str | None,
+    ) -> str:
+        resolved_scope = self._coerce_scope(scope)
+        if resolved_scope == "shared" and agent_id:
+            return "global"
+        if resolved_scope == "agent" and agent_id:
+            return "private"
+        return default_visibility
+
+    async def _find_superseded_memory_id(
+        self,
+        candidate: dict[str, Any],
+        *,
+        peer_key: str | None = None,
+        agent_id: str | None = None,
+    ) -> str | None:
+        supersedes_content = self._coerce_optional_str(candidate.get("supersedes_content"))
+        if not supersedes_content:
+            return None
+
+        matches = await self.store.vector_search(
+            supersedes_content,
+            max_results=5,
+            peer_key=peer_key,
+            agent_id=agent_id,
+        )
+        if not matches:
+            return None
+        return self._coerce_optional_str(matches[0].get("id"))
+
 
 class JsonArrayParseResult(TypedDict):
     ok: bool
@@ -486,3 +784,11 @@ class ExtractionResult(TypedDict):
     ok: bool
     items: list[dict[str, Any]]
     error: str | None
+    _raw_response: str
+    _transcript_chars: int
+    _llm_usage: dict[str, int] | None
+    _llm_duration_ms: int
+    _retry_needed: bool
+    _retry_llm_usage: dict[str, int] | None
+    _finish_reason: str
+    _items_before_cap: int
