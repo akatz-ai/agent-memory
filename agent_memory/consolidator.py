@@ -308,17 +308,24 @@ class MemoryConsolidator:
         agent_id: str | None = None,
         visibility: str = "global",
         source: str = "consolidation",
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         added = 0
         updated = 0
+        superseded = 0
+        skipped = 0
+        explicit_edges_created = 0
         new_or_updated_ids: list[str] = []
+        indexed_items: list[dict[str, Any]] = []
 
         for candidate in extracted:
             content = candidate.get("content", "").strip()
             if not content:
+                skipped += 1
                 continue
 
             action_name = self._coerce_action(candidate.get("action"))
+            memory_type = str(candidate.get("memory_type", "fact")).strip() or "fact"
+            importance = self._coerce_importance(candidate.get("importance", 0.5))
             candidate_visibility = self._resolve_visibility(
                 scope=candidate.get("scope"),
                 default_visibility=visibility,
@@ -335,8 +342,8 @@ class MemoryConsolidator:
                     await self.store.forget(superseded_id, reason="superseded")
                     memory_id = await self.store.save(
                         content=content,
-                        memory_type=candidate.get("memory_type", "fact"),
-                        importance=self._coerce_importance(candidate.get("importance", 0.5)),
+                        memory_type=memory_type,
+                        importance=importance,
                         source=source,
                         source_session=source_session,
                         context_tag=self._coerce_context_tag(candidate.get("context_tag")),
@@ -347,17 +354,31 @@ class MemoryConsolidator:
                         agent_id=agent_id,
                         visibility=candidate_visibility,
                         entities=self._normalize_entities(candidate.get("entities", [])),
-                        associations=[
-                            {
-                                "target_id": superseded_id,
-                                "relation_type": "supersedes",
-                                "weight": 1.0,
-                                "provenance": "memory_extraction",
-                            }
-                        ],
+                    )
+                    edge_id = await self.store.associate(
+                        source_id=memory_id,
+                        target_id=superseded_id,
+                        relation_type="supersedes",
+                        weight=1.0,
+                        provenance="memory_extraction",
+                        agent_id=agent_id,
+                        visibility=candidate_visibility,
                     )
                     added += 1
+                    superseded += 1
+                    explicit_edges_created += 1
                     new_or_updated_ids.append(memory_id)
+                    indexed_items.append(
+                        {
+                            "memory_id": memory_id,
+                            "content": content,
+                            "action": "supersede",
+                            "type": memory_type,
+                            "importance": importance,
+                            "superseded_memory_id": superseded_id,
+                            "edge_id": edge_id,
+                        }
+                    )
                     continue
 
                 logger.warning(
@@ -368,6 +389,7 @@ class MemoryConsolidator:
 
             action = await self._deduplicate(candidate, peer_key=peer_key, agent_id=agent_id)
             if action == "skip":
+                skipped += 1
                 continue
 
             if action.startswith("update:"):
@@ -375,8 +397,8 @@ class MemoryConsolidator:
                 ok = await self.store.update(
                     existing_id,
                     content=content,
-                    importance=self._coerce_importance(candidate.get("importance", 0.5)),
-                    memory_type=candidate.get("memory_type", "fact"),
+                    importance=importance,
+                    memory_type=memory_type,
                     source_message_ids=self._normalize_strings(candidate.get("source_message_ids")),
                     source_turn_ids=self._normalize_strings(candidate.get("source_turn_ids")),
                     extraction_run_id=self._coerce_optional_str(candidate.get("extraction_run_id")),
@@ -384,11 +406,22 @@ class MemoryConsolidator:
                 if ok:
                     updated += 1
                     new_or_updated_ids.append(existing_id)
+                    indexed_items.append(
+                        {
+                            "memory_id": existing_id,
+                            "content": content,
+                            "action": "reinforce",
+                            "type": memory_type,
+                            "importance": importance,
+                        }
+                    )
+                else:
+                    skipped += 1
             else:
                 memory_id = await self.store.save(
                     content=content,
-                    memory_type=candidate.get("memory_type", "fact"),
-                    importance=self._coerce_importance(candidate.get("importance", 0.5)),
+                    memory_type=memory_type,
+                    importance=importance,
                     source=source,
                     source_session=source_session,
                     context_tag=self._coerce_context_tag(candidate.get("context_tag")),
@@ -402,13 +435,29 @@ class MemoryConsolidator:
                 )
                 added += 1
                 new_or_updated_ids.append(memory_id)
+                indexed_items.append(
+                    {
+                        "memory_id": memory_id,
+                        "content": content,
+                        "action": "add",
+                        "type": memory_type,
+                        "importance": importance,
+                    }
+                )
 
-        edges_created = await self._create_entity_edges(
+        entity_edges_created = await self._create_entity_edges(
             new_or_updated_ids,
             agent_id=agent_id,
             visibility=visibility,
         )
-        return {"added": added, "updated": updated, "edges_created": edges_created}
+        return {
+            "added": added,
+            "updated": updated,
+            "edges_created": explicit_edges_created + entity_edges_created,
+            "superseded": superseded,
+            "skipped": skipped,
+            "indexed_items": indexed_items,
+        }
 
     async def _deduplicate(
         self,

@@ -409,6 +409,23 @@ async def test_index_extracted_handles_supersede_and_scope(store):
 
     assert stats["added"] == 2
     assert stats["updated"] == 0
+    assert stats["superseded"] == 1
+    assert stats["edges_created"] >= 1
+    assert stats["skipped"] == 0
+    assert len(stats["indexed_items"]) == 2
+    supersede_item, add_item = stats["indexed_items"]
+    assert supersede_item["content"] == "The analytics database is ClickHouse."
+    assert supersede_item["action"] == "supersede"
+    assert supersede_item["type"] == "fact"
+    assert supersede_item["importance"] == 0.9
+    assert supersede_item["superseded_memory_id"] == old_id
+    assert supersede_item["memory_id"]
+    assert supersede_item["edge_id"]
+    assert add_item["memory_id"]
+    assert add_item["content"] == "For this agent, review tests before changing docs."
+    assert add_item["action"] == "add"
+    assert add_item["type"] == "preference"
+    assert add_item["importance"] == 0.7
 
     old_memory = await store.get(old_id)
     assert old_memory is not None
