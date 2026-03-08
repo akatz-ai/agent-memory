@@ -273,7 +273,7 @@ class MemoryGraphStore:
         extraction_run_id: str | None = None,
         peer_key: str | None = None,
         agent_id: str | None = None,
-        visibility: str = "private",
+        visibility: str = "global",
         entities: list[str] | None = None,
         associations: list[dict[str, Any]] | None = None,
     ) -> str:
@@ -416,9 +416,15 @@ class MemoryGraphStore:
             return []
         await self._ensure_initialized()
 
+        import time as _time
+        from loguru import logger as _logger
+
         from lancedb.rerankers import RRFReranker
 
+        _t0 = _time.monotonic()
         query_vector = await self._embedding.embed_one(query)
+        _t1 = _time.monotonic()
+        _logger.info("hybrid_search: embed_one took {:.2f}s", _t1 - _t0)
 
         filters = ["forgotten = 0"]
         if memory_type:
@@ -432,6 +438,7 @@ class MemoryGraphStore:
         where_clause = " AND ".join(filters)
 
         vector_query = await self._search(self._memories, query_vector, query_type="vector")
+        _t2 = _time.monotonic()
         results = await (
             vector_query.nearest_to_text(query, columns="content")
             .where(where_clause)
@@ -439,6 +446,8 @@ class MemoryGraphStore:
             .limit(max_results)
             .to_list()
         )
+        _t3 = _time.monotonic()
+        _logger.info("hybrid_search: vector+fts+rerank took {:.2f}s", _t3 - _t2)
 
         scored_results = self._attach_similarity_scores(results)
         score_threshold = max(0.0, float(min_score))
@@ -562,6 +571,9 @@ class MemoryGraphStore:
         deduped = {row["id"]: row for row in results if row.get("id")}
 
         if graph_depth > 0:
+            import time as _time
+            from loguru import logger as _glogger
+            _gt0 = _time.monotonic()
             seed_ids = [row["id"] for row in results[:5] if row.get("id")]
             graph_results = await self._expand_graph(
                 seed_ids,
@@ -569,13 +581,21 @@ class MemoryGraphStore:
                 peer_key=peer_key,
                 agent_id=agent_id,
             )
+            _glogger.info(
+                "recall: graph_expand took {:.2f}s ({} seeds -> {} results)",
+                _time.monotonic() - _gt0, len(seed_ids), len(graph_results),
+            )
             for row in graph_results:
                 row_id = row.get("id")
                 if row_id and row_id not in deduped:
                     deduped[row_id] = row
 
         all_results = list(deduped.values())
-        await self.record_access([row["id"] for row in all_results if row.get("id")])
+        # Fire-and-forget access recording to avoid blocking retrieval
+        import asyncio as _asyncio
+        _access_ids = [row["id"] for row in all_results if row.get("id")]
+        if _access_ids:
+            _asyncio.create_task(self._record_access_bg(_access_ids))
         return all_results
 
     async def associate(
@@ -586,7 +606,7 @@ class MemoryGraphStore:
         weight: float = 1.0,
         provenance: str | None = None,
         agent_id: str | None = None,
-        visibility: str = "private",
+        visibility: str = "global",
     ) -> str:
         await self._ensure_initialized()
 
@@ -725,6 +745,14 @@ class MemoryGraphStore:
                 if row_id and row_id not in rows:
                     rows[row_id] = row
         return list(rows.values())
+
+    async def _record_access_bg(self, memory_ids: list[str]) -> None:
+        """Background task to record access without blocking retrieval."""
+        try:
+            await self.record_access(memory_ids)
+        except Exception as e:
+            from loguru import logger as _logger
+            _logger.warning("Background record_access failed: {}", e)
 
     async def record_access(self, memory_ids: list[str]) -> None:
         await self._ensure_initialized()

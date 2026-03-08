@@ -41,27 +41,39 @@ class PreTurnRetriever:
         agent_id: str | None = None,
         prompt_headroom_words: int | None = None,
     ) -> str:
+        import time as _time
+        from loguru import logger as _logger
+
         if not self.should_retrieve(current_message):
             return ""
 
         search_query = self._build_search_query(current_message, recent_turns)
         budget_words = self._resolve_context_budget(prompt_headroom_words)
+
+        _t0 = _time.monotonic()
         results = await self.store.recall(
             query=search_query,
             mode="hybrid",
             peer_key=peer_key,
             agent_id=agent_id,
             max_results=self.max_results,
-            graph_depth=1,
+            graph_depth=0,
         )
+        _t1 = _time.monotonic()
+        _logger.info("retriever.recall took {:.2f}s ({} results)", _t1 - _t0, len(results))
+
         if not results:
             return ""
 
-        return await self._compress_results(
+        _t2 = _time.monotonic()
+        compressed = await self._compress_results(
             results,
             current_message,
             budget_words=budget_words,
         )
+        _t3 = _time.monotonic()
+        _logger.info("retriever.compress took {:.2f}s", _t3 - _t2)
+        return compressed
 
     def should_retrieve(self, message: str) -> bool:
         stripped = message.strip()
